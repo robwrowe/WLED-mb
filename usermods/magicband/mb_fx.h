@@ -1,0 +1,298 @@
+// MagicBand+ looks as ten small effects, plus the raw values behind them.
+// Each one draws the band's five LEDs from a few packet bytes. No WLED code, no heap.
+// Written from the behaviour of firmware 61, and tested against it in emulation.
+#pragma once
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+
+namespace mb {
+
+struct RGB { uint8_t r, g, b; };
+constexpr uint8_t LEDS = 5;            // center, top right, bottom right, bottom left, top left
+
+static const RGB PALETTE[30] = {
+  {0x64,0xC8,0xFF},{0x44,0x89,0xFF},{0x10,0x50,0xFD},{0x28,0x00,0xFF},{0x00,0x00,0xFF},
+  {0xB7,0x4D,0xFF},{0xD7,0x99,0xFF},{0x60,0x09,0xE3},{0xAF,0x00,0xFF},{0xF3,0x61,0xF3},
+  {0xC3,0x36,0xC3},{0xC1,0x0B,0xC1},{0xFF,0x00,0xE8},{0xFF,0x00,0xC8},{0xFF,0x00,0x0A},
+  {0xFF,0x82,0x05},{0xFF,0xA0,0x20},{0xFF,0x8C,0x05},{0xFF,0xFF,0x00},{0xFF,0x64,0x00},
+  {0xFF,0x32,0x00},{0xFF,0x00,0x00},{0x00,0xFF,0xFF},{0x32,0xFF,0xC8},{0x00,0xC8,0x78},
+  {0x00,0xFF,0x00},{0x6E,0xFF,0x00},{0xE6,0xE6,0xFF},{0xFF,0xFF,0xFF},{0x00,0x00,0x00}};
+
+// Gradients 0x80..0xA3: stop count, then palette indexes.
+static const uint8_t GRADIENTS[36][11] = {
+  {7,0x15,0x14,0x12,0x19,0x17,0x04,0x08},{4,0x0A,0x05,0x06,0x0E},{3,0x04,0x02,0x14},
+  {10,0x15,0x1D,0x0D,0x1D,0x04,0x1D,0x19,0x1D,0x14,0x1D},{4,0x0F,0x13,0x10,0x11},
+  {7,0x15,0x14,0x12,0x19,0x16,0x04,0x0D},{3,0x15,0x1C,0x04},{3,0x19,0x1C,0x15},
+  {2,0x0C,0x17},{4,0x08,0x07,0x06,0x05},{3,0x14,0x0D,0x15},{3,0x15,0x16,0x12},
+  {4,0x15,0x04,0x1D,0x1D},{4,0x1C,0x16,0x1D,0x1D},{4,0x0D,0x15,0x1D,0x1D},
+  {3,0x14,0x04,0x0D},{3,0x15,0x19,0x04},{3,0x0D,0x16,0x04},{3,0x0D,0x12,0x15},
+  {3,0x0D,0x14,0x12},{3,0x0D,0x06,0x13},{3,0x0E,0x03,0x14},{3,0x12,0x14,0x08},
+  {3,0x03,0x16,0x06},{3,0x08,0x0D,0x04},{3,0x16,0x19,0x04},{3,0x04,0x01,0x06},
+  {2,0x14,0x0D},{2,0x0E,0x12},{2,0x0D,0x12},{2,0x14,0x04},{2,0x15,0x0D},{2,0x04,0x16},
+  {2,0x08,0x15},{2,0x0D,0x03},{2,0x17,0x08}};
+
+enum Kind : uint8_t { CHASE, COLOR_MIX, TWINKLE, SHIMMER, HEARTBEAT, PULSE, ALTERNATE, GRADIENT, DOT, KINDS };
+
+struct Params {
+  uint8_t sx, ix, c1, c2, c3;
+  bool o1, o2, o3;
+  RGB led[LEDS];                       // one colour per LED
+  uint8_t stops;                       // how many of them were given (gradient stops)
+};
+
+// Everything a running effect must remember between frames. All zero is a fresh start.
+struct State {
+  uint32_t base, frameAt, spinAt;
+  uint64_t rng;
+  float walk, spark[LEDS];
+  uint8_t sparkWait[LEDS], order[LEDS], step;
+  RGB from[LEDS], to[LEDS];
+  bool started;
+};
+
+class Fx {
+  const Params &p_;
+  State &s_;
+  uint32_t now_;
+  uint8_t r_[0x68] = {0};              // the band's registers, rebuilt on every call (a packet byte can name one)
+  uint8_t depth_ = 0;
+
+  uint32_t rnd(uint32_t n) {
+    s_.rng = s_.rng * 0x5851F42D4C957F2DULL + 1;
+    return ((uint32_t)(s_.rng >> 32) & 0x7FFFFFFF) % n;
+  }
+  static float clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+  static float sine(float turns) { return sinf(turns * 6.2831853f); }
+  static RGB mix(RGB a, RGB b, float t) {
+    t = clamp01(t);
+    return {(uint8_t)(a.r + (b.r - a.r) * t), (uint8_t)(a.g + (b.g - a.g) * t), (uint8_t)(a.b + (b.b - a.b) * t)};
+  }
+  static RGB scale(RGB c, uint8_t s) {
+    return {(uint8_t)(c.r * s >> 8), (uint8_t)(c.g * s >> 8), (uint8_t)(c.b * s >> 8)};
+  }
+
+  // A packet byte below 0x80 means twice its value. From 0x80 up it names a live source.
+  uint8_t val(uint8_t b) { return b & 0x80 ? get(b & 0x7F) : (uint8_t)(b << 1); }
+  uint8_t atLeast1(uint8_t v) { return v ? v : 1; }
+
+  uint8_t get(uint8_t r) {
+    if (depth_ > 6) return 0;
+    depth_++;
+    uint8_t v = 0;
+    if (r == 0) v = (uint8_t)((now_ - s_.base) / 100);
+    else if (r <= 0x30) v = r_[r];
+    else if (r <= 0x66) v = val(r_[r]);
+    else switch (r) {
+      case 0x6C: v = r_[0x24 + (uint64_t)((now_ - s_.base) % periodMs(r_[0x53], false)) * 4 / periodMs(r_[0x53], false)]; break;
+      case 0x70: v = wave(0x3D, 0); break;
+      case 0x72: v = wave(0x41, r_[0x45]); break;
+      case 0x74: v = wave(0x46, r_[0x4A]); break;
+      case 0x76: v = rnd(256); break;
+      case 0x77: case 0x7D: v = window(r == 0x7D); break;
+      case 0x7A: v = 255 - val(r_[0x4C]); break;
+      case 0x7B: v = 1; break;
+      case 0x7C: v = 255; break;
+    }
+    depth_--;
+    return v;
+  }
+
+  uint32_t periodMs(uint8_t b, bool fast) { return atLeast1(val(b)) * (fast ? 1u : 100u); }
+
+  // Waveform registers: mode, period, low, high. Mode bits: 0-3 shape, 4 skew, 5 fast, 6 reverse, 7 once.
+  uint8_t wave(uint8_t at, uint8_t phase) {
+    const uint8_t mode = r_[at], period = val(r_[at + 1]);
+    float t = (float)(now_ - s_.base) / (float)periodMs(r_[at + 1], mode & 0x20) + val(phase) / 255.0f;
+    if (!period) t = val(phase) / 255.0f;
+    const uint8_t cycle = (uint32_t)t;
+    if (mode & 0x80) t = t > 1 ? 1 : t;
+    else t -= floorf(t);
+    if (mode & 0x10) {
+      const float d = (val(r_[0x4B]) + 1) / 257.0f;
+      t = t > d ? (t - d) / (1 - d) * 0.5f + 0.5f : t / (d + d);
+    }
+    if (mode & 0x40) t = 1 - t;
+    float w = 0;
+    switch (mode & 0x0F) {
+      case 2: w = sine(t) * 0.5f + 0.5f; break;
+      case 4: w = sine(t * 0.5f); break;
+      case 5: w = sine(t + 0.25f) * 0.5f + 0.5f; break;
+      case 6: w = t; break;
+      case 7: w = t < 0.5f ? 1 : 0; break;
+      case 9: w = (t < 0.5f ? t : 1 - t) * 2; break;
+      case 10: {                                          // smooth noise, same every run
+        const float a = noise(cycle), b = noise(cycle + 1);
+        w = a + (b - a) * t; break;
+      }
+      case 11: {                                          // wandering brightness
+        const float by = (255 - r_[at + 1]) / 255.0f * 0.05f;
+        w = s_.walk = clamp01(s_.walk + (rnd(100) > 69 ? by : -by)); break;
+      }
+    }
+    const int lo = val(r_[at + 2]), hi = val(r_[at + 3]);
+    const float v = lo + (hi - lo) * clamp01(w);
+    return v > 0 ? (uint8_t)v : 0;
+  }
+  static float noise(uint8_t i) {
+    const uint64_t x = i * 0x5851F42D4C957F2DULL + 1;
+    return ((uint32_t)(x >> 32) & 0x7FFFFFFF) % 1000 / 1000.0f;
+  }
+
+  // High while register 32 is within `width` of register 34.
+  uint8_t window(bool soft) {
+    const int width = atLeast1(val(r_[0x35]));
+    int d = (int)val(r_[0x32]) - (int)val(r_[0x34]);
+    if (d < 0) d = -d;
+    float x = d <= width ? (float)(width - d) / width : 0;
+    if (soft) x = sine(x * 0.25f);
+    return (uint8_t)(clamp01(x) * 255);
+  }
+
+  RGB gradient(uint8_t id, uint8_t pos, bool smooth) {
+    const bool own = !(id & 0x80) || id > 0xA3;           // not built in: use the segment's colours
+    const uint8_t *g = GRADIENTS[own ? 0 : id & 0x7F];
+    const uint8_t n = own ? p_.stops : g[0];
+    auto stop = [&](uint8_t i) { return own ? p_.led[i] : PALETTE[g[1 + i]]; };
+    const uint8_t i = (n * pos) >> 8;
+    return smooth ? mix(stop(i), stop((i + 1) % n), n * pos / 256.0f - i) : stop(i);
+  }
+
+  RGB sparkle(uint8_t i) {                                // flash at random, then decay
+    float &v = s_.spark[i];
+    uint8_t &wait = s_.sparkWait[i];
+    if (v < 0.05f && !wait) {
+      if (rnd(128) < atLeast1(val(p_.sx))) { wait = 255; v = 1; }
+    } else if (wait && wait < 255) wait--;             // 255 = still fading
+    const float show = v > 0.05f ? v : 0;
+    if (show > 0) {
+      v = show * (atLeast1(val(p_.ix)) / 255.0f + 1) * 0.5f;
+      if (v < 0.05f) wait = 5;
+    }
+    return mix({0, 0, 0}, p_.led[i], show);
+  }
+
+  RGB candle(uint8_t i) {                                 // drift between the first two colours
+    float &v = s_.spark[i];
+    const uint8_t level = atLeast1(val(p_.sx));
+    const float rate = (255 - atLeast1(val(p_.ix))) / 255.0f * 0.1f;
+    const bool down = rnd(255) < level;
+    if (!s_.sparkWait[i]) { v = ((int)level + (int)rnd(50) - 25) / 255.0f; s_.sparkWait[i] = 1; }
+    v = clamp01(v * (1 + (down ? -rate : rate)));
+    return mix(p_.led[1], p_.led[0], v);
+  }
+
+  static uint16_t frameMs(uint8_t code) {                 // top two bits of the show's v1 byte
+    static const uint16_t MS[4] = {50, 100, 250, 500};
+    return MS[code & 3];
+  }
+
+  // Move every colour one place per step. The band only moves on a frame, so steps round up to one.
+  void spin(RGB *out, uint8_t stepByte, uint8_t frameCode, bool shuffle) {
+    const uint8_t v = val(stepByte);
+    const uint32_t f = frameMs(frameCode), stepMs = ((v > 0x40 ? 2u * v : 128u) / f + 1) * f;
+    if (now_ - s_.spinAt >= stepMs) {
+      s_.spinAt += (now_ - s_.spinAt) / stepMs * stepMs;
+      if (shuffle) for (uint8_t &o : s_.order) o = rnd(LEDS);
+      else s_.step = (s_.step + 1) % LEDS;
+    }
+    RGB from[LEDS];
+    memcpy(from, out, sizeof from);
+    for (uint8_t i = 0; i < LEDS; i++) out[i] = from[shuffle ? s_.order[i] : (i + s_.step) % LEDS];
+  }
+
+  uint8_t mode() const { return (p_.c3 & 0x1F) | (p_.o1 ? 0x80 : 0) | (p_.o2 ? 0x40 : 0) | (p_.o3 ? 0x20 : 0); }
+
+  // One LED frame, before any smoothing.
+  void frame(Kind kind, RGB *out) {
+    r_[0x40] = r_[0x44] = r_[0x49] = 0x7F;                // waves reach full by default
+    r_[0x4B] = 0x40; r_[0x0A] = 0x10;
+    for (uint8_t i = 0; i < LEDS; i++) r_[0x15 + i] = i;
+    uint8_t level = 255;
+    switch (kind) {
+      case CHASE: level = val(p_.ix); break;
+      case HEARTBEAT:
+        r_[0x3D] = p_.c3; r_[0x3E] = p_.sx;
+        r_[0x32] = 0xF0; r_[0x34] = p_.ix; r_[0x35] = p_.c1;
+        level = window(p_.o1);
+        break;
+      case PULSE:
+        r_[0x41] = mode(); r_[0x42] = p_.sx; r_[0x43] = p_.ix; r_[0x45] = p_.c2; r_[0x4B] = p_.c1;
+        level = get(0x72);
+        break;
+      case COLOR_MIX: case ALTERNATE:
+        r_[0x46] = mode() & 0x7F; r_[0x47] = p_.sx;
+        r_[0x48] = kind == ALTERNATE ? p_.ix : 0;
+        r_[0x4A] = 0x40;
+        break;
+      case GRADIENT:
+        r_[0x46] = p_.c3 | (p_.o3 ? 0x40 : 0); r_[0x47] = p_.sx; r_[0x4A] = 0x40;
+        break;
+      case SHIMMER:
+        r_[0x53] = p_.sx; r_[0x24] = r_[0x26] = p_.ix; r_[0x25] = r_[0x27] = p_.c1;
+        break;
+      default: break;
+    }
+    const uint8_t w = kind == COLOR_MIX || kind == ALTERNATE || kind == GRADIENT ? get(0x74) : 0;
+    const uint8_t lit = kind == SHIMMER ? get(0x6C) >> 1 : 0x1F;
+
+    for (uint8_t i = 0; i < LEDS; i++) {
+      RGB c = p_.led[i];
+      switch (kind) {
+        case COLOR_MIX: {
+          uint8_t m = w + val(p_.ix) * i;
+          if (i) m = ~m;
+          c = mix(p_.led[0], p_.led[1], m / 255.0f); break;
+        }
+        case ALTERNATE: c = scale(c, i ? 255 - w : w); break;
+        case TWINKLE: c = p_.o2 ? candle(i) : sparkle(i); break;
+        case GRADIENT: c = gradient(p_.c1, w + val(p_.ix) * i, p_.o2); break;
+        case DOT: {
+          const uint8_t k = atLeast1(val(p_.sx));
+          const uint8_t at = (uint8_t)((now_ - s_.base) % (100u * k) / 100u);
+          c = p_.led[at == (uint8_t)((val(p_.ix) >> 4) * i) % k ? 0 : 1]; break;
+        }
+        default: break;
+      }
+      out[i] = lit >> i & 1 ? c : RGB{0, 0, 0};
+    }
+    if (kind == CHASE) spin(out, p_.sx, p_.c3, p_.o1);
+    if (kind == COLOR_MIX && p_.o1) spin(out, p_.c1, p_.c2, false);
+    if (kind == GRADIENT && p_.o1) spin(out, 0x20, p_.c2, false);
+    if (level < 255) for (uint8_t i = 0; i < LEDS; i++) out[i] = scale(out[i], level);
+  }
+
+ public:
+  Fx(const Params &p, State &s, uint32_t now) : p_(p), s_(s), now_(now) {}
+
+  // Two kinds of two-color show. True: the center plays against the ring, whose four LEDs move together.
+  // False: each LED is its own step. A Color Mix offset of up to 5 (about 4% of a wave per LED) still reads as a ring.
+  static bool isRing(Kind kind, const Params &p) {
+    if (kind == COLOR_MIX) { if (p.o1 || p.ix > 5) return false; }
+    else if (kind != HEARTBEAT && kind != PULSE && kind != ALTERNATE) return false;
+    for (uint8_t i = 2; i < LEDS; i++) if (memcmp(&p.led[i], &p.led[1], sizeof(RGB))) return false;
+    return true;
+  }
+
+  void draw(Kind kind, RGB *out) {
+    if (!s_.started) {
+      s_.started = true;
+      s_.base = s_.frameAt = s_.spinAt = now_;
+      s_.walk = 0.5f;
+      for (uint8_t i = 0; i < LEDS; i++) s_.order[i] = i;
+      if (kind == TWINKLE) { frame(kind, s_.from); memcpy(s_.to, s_.from, sizeof s_.to); }
+    }
+    if (kind != TWINKLE) { frame(kind, out); return; }
+
+    // Twinkles advance once per band frame, so their rate depends on the frame time.
+    const uint16_t ms = frameMs(p_.c3);
+    uint32_t due = (now_ - s_.frameAt) / ms;
+    s_.frameAt += due * ms;
+    if (due > 8) due = 8;
+    while (due--) { memcpy(s_.from, s_.to, sizeof s_.from); frame(kind, s_.to); }
+    for (uint8_t i = 0; i < LEDS; i++)
+      out[i] = p_.o1 ? mix(s_.from[i], s_.to[i], (float)(now_ - s_.frameAt) / ms) : s_.to[i];
+  }
+};
+
+}  // namespace mb
