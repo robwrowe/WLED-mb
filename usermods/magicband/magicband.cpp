@@ -6,6 +6,8 @@
 // colour of band LED i % 5, so a five-colour strobe keeps those colours.
 // Ring shows, where the center plays against the ring, put the center on the pixels set as
 // "center" in the usermod settings and the ring on the rest. The effect picks from its own values.
+// A look can also give each segment a role: outer or inner walks five colors on a chase and
+// splits center from ring on a ring show; a LED index paints that one band LED.
 //
 // Sliders take the packet's own bytes, so a rule can copy a byte straight into one.
 //
@@ -23,6 +25,61 @@ constexpr uint8_t RANDOM = 31;
 
 // Strip pixels that act as the band's center LED in ring shows. Equal values turn the split off.
 uint16_t centerStart = 48, centerStop = 94;
+
+// Per WLED segment id. 0 walks the band, 1 is outer, 2 is inner, 3+n is band LED n.
+constexpr uint8_t ROLE_WALK = 0, ROLE_OUTER = 1, ROLE_INNER = 2, ROLE_LED = 3;
+uint8_t segRole[MAX_NUM_SEGMENTS];
+
+void clearRoles() { memset(segRole, 0, sizeof(segRole)); }
+
+// Role of the segment being drawn. Unknown ids walk the band.
+uint8_t currentRole() {
+  const uint8_t id = strip.getCurrSegmentId();
+  return id < MAX_NUM_SEGMENTS ? segRole[id] : ROLE_WALK;
+}
+
+// Band LED a bound segment follows, or -1 when the segment walks the band.
+int boundLed(uint8_t role) {
+  return role >= ROLE_LED && role < ROLE_LED + mb::LEDS ? role - ROLE_LED : -1;
+}
+
+bool roleIs(const char *role, const char *name) { return role && strncmp(role, name, 16) == 0; }
+
+// Accept a LED index, a zone name, or a corner / band name. Anything else walks the band.
+uint8_t parseRole(JsonVariantConst v) {
+  if (v.is<int>()) {
+    const int n = v.as<int>();
+    return n >= 0 && n < mb::LEDS ? (uint8_t)(ROLE_LED + n) : ROLE_WALK;
+  }
+  const char *role = v.as<const char *>();
+  if (!role || !role[0] || roleIs(role, "all") || roleIs(role, "walk")) return ROLE_WALK;
+  if (roleIs(role, "outer")) return ROLE_OUTER;
+  // "center" is the inner zone: chase walks five colors, a ring show uses the center LED.
+  if (roleIs(role, "inner") || roleIs(role, "center")) return ROLE_INNER;
+  if (roleIs(role, "topRight") || roleIs(role, "band1") || roleIs(role, "1")) return ROLE_LED + 1;
+  if (roleIs(role, "bottomRight") || roleIs(role, "band2") || roleIs(role, "2")) return ROLE_LED + 2;
+  if (roleIs(role, "bottomLeft") || roleIs(role, "band3") || roleIs(role, "3")) return ROLE_LED + 3;
+  if (roleIs(role, "topLeft") || roleIs(role, "band4") || roleIs(role, "4")) return ROLE_LED + 4;
+  if (roleIs(role, "band0") || roleIs(role, "0")) return ROLE_LED;
+  return ROLE_WALK;
+}
+
+const char *roleName(uint8_t role) {
+  if (role == ROLE_OUTER) return "outer";
+  if (role == ROLE_INNER) return "inner";
+  if (role == ROLE_LED) return "0";
+  if (role == ROLE_LED + 1) return "1";
+  if (role == ROLE_LED + 2) return "2";
+  if (role == ROLE_LED + 3) return "3";
+  if (role == ROLE_LED + 4) return "4";
+  return "all";
+}
+
+// Color index for a twinkle or wand pixel. A bound LED uses that LED; otherwise the five repeat.
+uint8_t strobeLed(unsigned i) {
+  const int led = boundLed(currentRole());
+  return led >= 0 ? (uint8_t)led : (uint8_t)(i % mb::LEDS);
+}
 
 struct Data { mb::State state; uint8_t roll[mb::LEDS]; uint16_t twinkleCount; };
 struct PixelTwinkle { float spark; uint8_t wait; mb::RGB from, to; };
@@ -75,8 +132,10 @@ Data *begin(mb::Params &p) {
   Data *d = reinterpret_cast<Data *>(SEGENV.data);
   if (SEGENV.call == 0) {
     memset(d, 0, sizeof(Data));
-    d->state.rng = hw_random();
-    for (uint8_t &r : d->roll) r = hw_random8(28);
+    // Bound segments share one sequence so two copies of the same LED stay together.
+    const bool shared = currentRole() != ROLE_WALK;
+    d->state.rng = shared ? 0x4D42u : hw_random();
+    for (uint8_t i = 0; i < mb::LEDS; i++) d->roll[i] = shared ? (uint8_t)((i * 5u + 3u) % 28u) : hw_random8(28);
   }
   p.sx = SEGMENT.speed;   p.ix = SEGMENT.intensity;
   p.c1 = SEGMENT.custom1; p.c2 = SEGMENT.custom2; p.c3 = SEGMENT.custom3;
@@ -85,8 +144,21 @@ Data *begin(mb::Params &p) {
   return d;
 }
 
-// Paint one band frame onto the segment: repeat five LEDs, or split center and ring.
+// Paint one band frame onto the segment: one bound LED, a zone, or the repeating five.
 void paintBand(const mb::RGB *led, bool ring) {
+  const uint8_t role = currentRole();
+  const int ledIndex = boundLed(role);
+  if (ledIndex >= 0) {
+    SEGMENT.fill(toColor(led[ledIndex]));
+    return;
+  }
+  if (role == ROLE_OUTER || role == ROLE_INNER) {
+    if (ring) {
+      SEGMENT.fill(toColor(led[role == ROLE_INNER ? 0 : 1]));
+      return;
+    }
+    ring = false;                                            // chase walks all five along this segment
+  }
   for (unsigned i = 0; i < SEGLEN; i++) {
     unsigned n = i % mb::LEDS;
     if (ring) {
@@ -126,8 +198,9 @@ void mode_mb_twinkle() {
   const bool reset = SEGENV.call == 0 || d->twinkleCount != SEGLEN;
   if (reset) {
     memset(SEGENV.data, 0, need);
-    d->state.rng = hw_random();
-    for (uint8_t &r : d->roll) r = hw_random8(28);
+    const bool shared = currentRole() != ROLE_WALK;
+    d->state.rng = shared ? 0x4D42u : hw_random();
+    for (uint8_t i = 0; i < mb::LEDS; i++) d->roll[i] = shared ? (uint8_t)((i * 5u + 3u) % 28u) : hw_random8(28);
     d->twinkleCount = SEGLEN;
   }
   mb::Params p;
@@ -137,14 +210,14 @@ void mode_mb_twinkle() {
   uint8_t due = fx.twinkleFrames(ms);
   if (reset) {
     for (unsigned i = 0; i < SEGLEN; i++) {
-      pix[i].to = fx.stepTwinkle(pix[i].spark, pix[i].wait, p.led[i % mb::LEDS]);
+      pix[i].to = fx.stepTwinkle(pix[i].spark, pix[i].wait, p.led[strobeLed(i)]);
       pix[i].from = pix[i].to;
     }
   }
   while (due--) {
     for (unsigned i = 0; i < SEGLEN; i++) {
       pix[i].from = pix[i].to;
-      pix[i].to = fx.stepTwinkle(pix[i].spark, pix[i].wait, p.led[i % mb::LEDS]);
+      pix[i].to = fx.stepTwinkle(pix[i].spark, pix[i].wait, p.led[strobeLed(i)]);
     }
   }
   const float t = fx.twinkleBlend(ms);
@@ -170,7 +243,7 @@ void mode_mb_wand() {
     uint32_t level = p.c1;
     if ((r & 0xFF) <= p.c2 && in >= start && in - start < tail) level = max<uint32_t>(level, 255 - (in - start) * 255 / tail);
     if (level > 255) level = 255;
-    SEGMENT.setPixelColor(i, color_blend(BLACK, toColor(p.led[i % mb::LEDS]), level));
+    SEGMENT.setPixelColor(i, color_blend(BLACK, toColor(p.led[strobeLed(i)]), level));
   }
 }
 
@@ -233,6 +306,33 @@ class MagicBandUsermod : public Usermod {
     JsonObject o = root.createNestedObject(F("magicband"));
     o[F("firstFx")] = first_;
     o[F("pal")] = WLED_USERMOD_PALETTE_ID_BASE - paletteSlot();
+  }
+
+  // Roles travel with the look. A segment post with no roles clears the previous look.
+  void readFromJsonState(JsonObject &root) override {
+    JsonObject mb = root[F("magicband")];
+    if (!mb.isNull() && mb[F("roles")].is<JsonArray>()) {
+      clearRoles();
+      for (JsonObject item : mb[F("roles")].as<JsonArray>()) {
+        const int id = item[F("id")] | -1;
+        if (id < 0 || id >= MAX_NUM_SEGMENTS) continue;
+        segRole[id] = parseRole(item[F("role")]);
+      }
+      return;
+    }
+    if (!root[F("seg")].isNull()) clearRoles();
+  }
+
+  void addToJsonState(JsonObject &root) override {
+    JsonObject o = root[F("magicband")];
+    if (o.isNull()) o = root.createNestedObject(F("magicband"));
+    JsonArray roles = o.createNestedArray(F("roles"));
+    for (uint8_t id = 0; id < MAX_NUM_SEGMENTS; id++) {
+      if (segRole[id] == ROLE_WALK) continue;
+      JsonObject item = roles.createNestedObject();
+      item[F("id")] = id;
+      item[F("role")] = roleName(segRole[id]);
+    }
   }
 };
 
