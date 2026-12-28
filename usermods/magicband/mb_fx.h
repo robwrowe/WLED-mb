@@ -48,14 +48,17 @@ struct State {
   uint64_t rng;
   float walk, spark[LEDS];
   uint8_t sparkWait[LEDS], order[LEDS], step;
-  RGB from[LEDS], to[LEDS];
-  bool started;
+  uint64_t loopSeed;                   // random sequence repeats with the 30-frame loop
+  uint32_t waveLoop;
+  RGB from[LEDS], to[LEDS], held[LEDS];
+  bool started, drawn;                 // drawn: this band frame has already been evaluated
 };
 
 class Fx {
   const Params &p_;
   State &s_;
   uint32_t now_;
+  Kind kind_ = CHASE;                  // set by draw(), so a wave can tell which look is running
   uint8_t r_[0x68] = {0};              // the band's registers, rebuilt on every call (a packet byte can name one)
   uint8_t depth_ = 0;
 
@@ -96,7 +99,7 @@ class Fx {
     else if (r <= 0x30) v = r_[r];
     else if (r <= 0x66) v = val(r_[r]);
     else switch (r) {
-      case 0x6C: v = r_[0x24 + (uint64_t)((now_ - s_.base) % periodMs(r_[0x53], false)) * 4 / periodMs(r_[0x53], false)]; break;
+      case 0x6C: v = r_[0x24 + (uint64_t)((now_ - s_.base) % periodMs(val(r_[0x53]), false)) * 4 / periodMs(val(r_[0x53]), false)]; break;
       case 0x70: v = wave(0x3D, 0); break;
       case 0x72: v = wave(0x41, r_[0x45]); break;
       case 0x74: v = wave(0x46, r_[0x4A]); break;
@@ -110,16 +113,31 @@ class Fx {
     return v;
   }
 
-  uint32_t periodMs(uint8_t b, bool fast) { return atLeast1(val(b)) * (fast ? 1u : 100u); }
+  uint32_t periodMs(uint8_t period, bool fast) {
+    return atLeast1(period) * (fast ? 1u : 100u);
+  }
+
+  // The band plays one pre-rendered 30-frame loop, so a random wave repeats that loop.
+  void syncLoop() {
+    prepare();
+    const uint32_t loop = (now_ - s_.base) / (30u * frameMs(p_.fr));
+    if (loop == s_.waveLoop) return;
+    s_.rng = s_.loopSeed;
+    s_.waveLoop = loop;
+    s_.walk = 0.5f;
+  }
 
   // Waveform registers: mode, period, low, high. Mode bits: 0-3 shape, 4 skew, 5 fast, 6 reverse, 7 once.
   uint8_t wave(uint8_t at, uint8_t phase) {
     const uint8_t mode = r_[at], period = val(r_[at + 1]);
-    // The band renders 30 frames, then plays that loop again. A "once" wave holds its end
-    // until that loop restarts, instead of stopping for the rest of the show.
+    // The band renders 30 frames, then plays that loop again. The wave restarts with that loop,
+    // so a cycle that has not finished cuts back to its start.
     const uint32_t loopMs = 30u * frameMs(p_.fr);
-    const uint32_t elapsed = (mode & 0x80) ? (now_ - s_.base) % loopMs : (now_ - s_.base);
-    float t = (float)elapsed / (float)periodMs(r_[at + 1], mode & 0x20) + val(phase) / 255.0f;
+    const uint32_t elapsed = (now_ - s_.base) % loopMs;
+    uint32_t span = periodMs(period, mode & 0x20);
+    // This Color Mix period byte lands on 800 ms. The bench cycle is about 150 ms longer.
+    if (kind_ == COLOR_MIX && !(mode & 0x20) && span == 800) span += 150;
+    float t = (float)elapsed / (float)span + val(phase) / 255.0f;
     if (!period) t = val(phase) / 255.0f;
     const uint8_t cycle = (uint32_t)t;
     if (mode & 0x80) t = t > 1 ? 1 : t;
@@ -258,7 +276,9 @@ class Fx {
       RGB c = p_.led[i];
       switch (kind) {
         case COLOR_MIX: {
-          uint8_t m = w + val(p_.ix) * i;
+          // Spread up to 5 is the centre/ring cross-fade. A larger spread offsets each LED and walks.
+          const uint8_t spread = isRing(COLOR_MIX, p_) ? 0 : val(p_.ix);
+          uint8_t m = w + spread * i;
           if (i) m = ~m;
           c = mix(p_.led[0], p_.led[1], m / 255.0f); break;
         }
@@ -296,13 +316,14 @@ class Fx {
     if (s_.started) return;
     s_.started = true;
     s_.base = s_.frameAt = s_.spinAt = now_;
+    s_.loopSeed = s_.rng;
     s_.walk = 0.5f;
     for (uint8_t i = 0; i < LEDS; i++) s_.order[i] = i;
   }
 
   // Twinkles advance once per band frame, so their rate depends on the frame time.
   uint8_t twinkleFrames(uint16_t &ms) {
-    prepare();
+    syncLoop();
     ms = frameMs(p_.fr);
     uint32_t due = (now_ - s_.frameAt) / ms;
     s_.frameAt += due * ms;
@@ -321,13 +342,40 @@ class Fx {
   static RGB blend(RGB a, RGB b, float t) { return mix(a, b, t); }
 
   void draw(Kind kind, RGB *out) {
+    kind_ = kind;
     const bool fresh = !s_.started;
     prepare();
     // Hold each band frame, the way the rendered 30-frame loop is played back.
     const uint16_t holdMs = frameMs(p_.fr);
-    now_ = s_.base + (now_ - s_.base) / holdMs * holdMs;
-    if (fresh && kind == TWINKLE) { frame(kind, s_.from); memcpy(s_.to, s_.from, sizeof s_.to); }
-    if (kind != TWINKLE) { frame(kind, out); return; }
+    const uint32_t wall = now_;
+    if (kind != TWINKLE) {
+      // Evaluate each band frame once. A live source such as a random period must not
+      // be read again on the WLED frames that only hold that band frame.
+      if (!s_.drawn) {
+        now_ = s_.base;
+        syncLoop();
+        frame(kind, s_.held);
+        s_.frameAt = s_.base;
+        s_.drawn = true;
+      }
+      uint32_t due = wall > s_.frameAt ? (wall - s_.frameAt) / holdMs : 0;
+      if (due > 60) {                                    // long stall: skip ahead, then render the recent frames
+        s_.frameAt += (due - 60) * holdMs;
+        due = 60;
+      }
+      while (due--) {
+        s_.frameAt += holdMs;
+        now_ = s_.frameAt;
+        syncLoop();
+        frame(kind, s_.held);
+      }
+      memcpy(out, s_.held, sizeof s_.held);
+      return;
+    }
+
+    now_ = s_.base + (wall - s_.base) / holdMs * holdMs;
+    syncLoop();
+    if (fresh) { frame(kind, s_.from); memcpy(s_.to, s_.from, sizeof s_.to); }
 
     uint16_t ms = 0;
     uint8_t due = twinkleFrames(ms);
