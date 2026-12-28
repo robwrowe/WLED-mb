@@ -36,6 +36,7 @@ enum Kind : uint8_t { CHASE, COLOR_MIX, TWINKLE, SHIMMER, HEARTBEAT, PULSE, ALTE
 
 struct Params {
   uint8_t sx, ix, c1, c2, c3;
+  uint8_t fr;                          // band frame code: 0=50 ms, 1=100, 2=250, 3=500
   bool o1, o2, o3;
   RGB led[LEDS];                       // one colour per LED
   uint8_t stops;                       // how many of them were given (gradient stops)
@@ -114,7 +115,11 @@ class Fx {
   // Waveform registers: mode, period, low, high. Mode bits: 0-3 shape, 4 skew, 5 fast, 6 reverse, 7 once.
   uint8_t wave(uint8_t at, uint8_t phase) {
     const uint8_t mode = r_[at], period = val(r_[at + 1]);
-    float t = (float)(now_ - s_.base) / (float)periodMs(r_[at + 1], mode & 0x20) + val(phase) / 255.0f;
+    // The band renders 30 frames, then plays that loop again. A "once" wave holds its end
+    // until that loop restarts, instead of stopping for the rest of the show.
+    const uint32_t loopMs = 30u * frameMs(p_.fr);
+    const uint32_t elapsed = (mode & 0x80) ? (now_ - s_.base) % loopMs : (now_ - s_.base);
+    float t = (float)elapsed / (float)periodMs(r_[at + 1], mode & 0x20) + val(phase) / 255.0f;
     if (!period) t = val(phase) / 255.0f;
     const uint8_t cycle = (uint32_t)t;
     if (mode & 0x80) t = t > 1 ? 1 : t;
@@ -200,7 +205,9 @@ class Fx {
 
   // Move every colour one place per step. The band only moves on a frame, so steps round up to one.
   void spin(RGB *out, uint8_t stepByte, uint8_t frameCode, bool shuffle) {
-    const uint8_t v = val(stepByte);
+    // WLED speed 128 is not a chase step. The packet fallback is 32, and 128 would read the clock.
+    const uint8_t step = (stepByte & 0x80) ? 32 : stepByte;
+    const uint8_t v = val(step);
     const uint32_t f = frameMs(frameCode), stepMs = ((v > 0x40 ? 2u * v : 128u) / f + 1) * f;
     if (now_ - s_.spinAt >= stepMs) {
       s_.spinAt += (now_ - s_.spinAt) / stepMs * stepMs;
@@ -267,9 +274,9 @@ class Fx {
       }
       out[i] = lit >> i & 1 ? c : RGB{0, 0, 0};
     }
-    if (kind == CHASE) spin(out, p_.sx, p_.c3, p_.o1);
-    if (kind == COLOR_MIX && p_.o1) spin(out, p_.c1, p_.c2, false);
-    if (kind == GRADIENT && p_.o1) spin(out, 0x20, p_.c2, false);
+    if (kind == CHASE) spin(out, p_.sx, p_.fr, p_.o1);
+    if (kind == COLOR_MIX && p_.o1) spin(out, p_.c1, p_.fr, false);
+    if (kind == GRADIENT && p_.o1) spin(out, 0x20, p_.fr, false);
     if (level < 255) for (uint8_t i = 0; i < LEDS; i++) out[i] = scale(out[i], level);
   }
 
@@ -296,7 +303,7 @@ class Fx {
   // Twinkles advance once per band frame, so their rate depends on the frame time.
   uint8_t twinkleFrames(uint16_t &ms) {
     prepare();
-    ms = frameMs(p_.c3);
+    ms = frameMs(p_.fr);
     uint32_t due = (now_ - s_.frameAt) / ms;
     s_.frameAt += due * ms;
     if (due > 8) due = 8;
@@ -316,6 +323,9 @@ class Fx {
   void draw(Kind kind, RGB *out) {
     const bool fresh = !s_.started;
     prepare();
+    // Hold each band frame, the way the rendered 30-frame loop is played back.
+    const uint16_t holdMs = frameMs(p_.fr);
+    now_ = s_.base + (now_ - s_.base) / holdMs * holdMs;
     if (fresh && kind == TWINKLE) { frame(kind, s_.from); memcpy(s_.to, s_.from, sizeof s_.to); }
     if (kind != TWINKLE) { frame(kind, out); return; }
 

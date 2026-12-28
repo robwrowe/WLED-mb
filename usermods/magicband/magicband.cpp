@@ -30,7 +30,95 @@ uint16_t centerStart = 48, centerStop = 94;
 constexpr uint8_t ROLE_WALK = 0, ROLE_OUTER = 1, ROLE_INNER = 2, ROLE_LED = 3;
 uint8_t segRole[MAX_NUM_SEGMENTS];
 
+// Show window from the packet timing bytes. plays 0 leaves the look up until the next packet.
+uint8_t showPlays = 0, showFrame = 0, showFade = 0, showHold = 0, showDelay = 0;
+bool showFrameKnown = false, showArmed = false;
+uint32_t showAt = 0;
+constexpr uint8_t STRIP_PEAK = 200;                      // long-strip peak for pulse, mix, and twinkle
+
 void clearRoles() { memset(segRole, 0, sizeof(segRole)); }
+
+void clearShow() {
+  showPlays = showFrame = showFade = showHold = showDelay = 0;
+  showFrameKnown = showArmed = false;
+}
+
+uint16_t frameMsOf(uint8_t code) {
+  static const uint16_t MS[4] = {50, 100, 250, 500};
+  return MS[code & 3];
+}
+
+uint16_t quarterMs(uint8_t code) {
+  static const uint16_t MS[4] = {0, 500, 1000, 2000};
+  return MS[code & 3];
+}
+
+// Decode v0/v1, then let explicit fields override. Values are clamped at this ingress.
+void readShowTiming(JsonObjectConst mb) {
+  if (mb["v1"].is<int>()) {
+    const uint8_t v1 = (uint8_t)constrain(mb["v1"].as<int>(), 0, 255);
+    if (v1 == 0) {                                         // special case: 100 ms, 1 play, no fade
+      showFrame = 1; showFade = 0; showPlays = 1;
+    } else {
+      showFrame = v1 >> 6;
+      showFade = (v1 >> 4) & 3;
+      showPlays = v1 & 0x0F;
+      if (!showPlays) showPlays = 1;
+    }
+    showFrameKnown = true;
+  }
+  if (mb["v0"].is<int>()) {
+    const uint8_t v0 = (uint8_t)constrain(mb["v0"].as<int>(), 0, 255);
+    showHold = v0 >> 6;
+    showDelay = v0 & 0x3F;
+  }
+  if (mb["plays"].is<int>()) {
+    const int plays = mb["plays"].as<int>();
+    showPlays = plays <= 0 ? 0 : (uint8_t)constrain(plays, 1, 15);
+  }
+  if (mb["frame"].is<int>()) {
+    showFrame = (uint8_t)constrain(mb["frame"].as<int>(), 0, 3);
+    showFrameKnown = true;
+  }
+  if (mb["fade"].is<int>()) showFade = (uint8_t)constrain(mb["fade"].as<int>(), 0, 3);
+  if (mb["hold"].is<int>()) showHold = (uint8_t)constrain(mb["hold"].as<int>(), 0, 3);
+  if (mb["delay"].is<int>()) showDelay = (uint8_t)constrain(mb["delay"].as<int>(), 0, 63);
+  showArmed = false;
+}
+
+// Brightness of the show window: delay, plays, hold, then fade to black.
+uint8_t showGain(uint32_t now) {
+  if (!showPlays) return 255;
+  if (!showArmed) { showAt = now; showArmed = true; }
+  const uint32_t elapsed = now - showAt;
+  const uint32_t delay = (uint32_t)showDelay * 20u;
+  if (elapsed < delay) return 0;
+  const uint32_t t = elapsed - delay;
+  const uint32_t run = 30u * frameMsOf(showFrame) * showPlays + quarterMs(showHold);
+  const uint16_t fade = quarterMs(showFade);
+  if (t < run) return 255;
+  if (!fade || t >= run + fade) return 0;
+  return (uint8_t)(255u - (t - run) * 255u / fade);
+}
+
+uint8_t effectFrame(mb::Kind kind, const mb::Params &p) {
+  if (showFrameKnown) return showFrame;
+  if (kind == mb::CHASE || kind == mb::TWINKLE) return p.c3 & 3;
+  if (kind == mb::COLOR_MIX || kind == mb::GRADIENT) return p.c2 & 3;
+  return 0;                                                // pulse and the other looks default to 50 ms
+}
+
+mb::RGB scaleRGB(mb::RGB c, uint8_t s) {
+  return {(uint8_t)((uint16_t)c.r * s / 255), (uint8_t)((uint16_t)c.g * s / 255), (uint8_t)((uint16_t)c.b * s / 255)};
+}
+
+// Peak and show window. Pulse, mix, and twinkle stay under full duty on a strip longer than five LEDs.
+uint8_t paintGain(mb::Kind kind) {
+  uint8_t gain = showGain(strip.now);
+  if (SEGLEN > mb::LEDS && (kind == mb::PULSE || kind == mb::COLOR_MIX || kind == mb::TWINKLE))
+    gain = (uint8_t)((uint16_t)gain * STRIP_PEAK / 255);
+  return gain;
+}
 
 // Role of the segment being drawn. Unknown ids walk the band.
 uint8_t currentRole() {
@@ -140,21 +228,24 @@ Data *begin(mb::Params &p) {
   p.sx = SEGMENT.speed;   p.ix = SEGMENT.intensity;
   p.c1 = SEGMENT.custom1; p.c2 = SEGMENT.custom2; p.c3 = SEGMENT.custom3;
   p.o1 = SEGMENT.check1;  p.o2 = SEGMENT.check2;  p.o3 = SEGMENT.check3;
+  p.fr = 0;
   readColors(p, d->roll);
   return d;
 }
 
 // Paint one band frame onto the segment: one bound LED, a zone, or the repeating five.
-void paintBand(const mb::RGB *led, bool ring) {
+void paintBand(const mb::RGB *led, bool ring, uint8_t gain) {
+  mb::RGB lit[mb::LEDS];
+  for (uint8_t i = 0; i < mb::LEDS; i++) lit[i] = scaleRGB(led[i], gain);
   const uint8_t role = currentRole();
   const int ledIndex = boundLed(role);
   if (ledIndex >= 0) {
-    SEGMENT.fill(toColor(led[ledIndex]));
+    SEGMENT.fill(toColor(lit[ledIndex]));
     return;
   }
   if (role == ROLE_OUTER || role == ROLE_INNER) {
     if (ring) {
-      SEGMENT.fill(toColor(led[role == ROLE_INNER ? 0 : 1]));
+      SEGMENT.fill(toColor(lit[role == ROLE_INNER ? 0 : 1]));
       return;
     }
     ring = false;                                            // chase walks all five along this segment
@@ -165,7 +256,7 @@ void paintBand(const mb::RGB *led, bool ring) {
       const unsigned at = SEGMENT.start + i * SEGMENT.groupLength();
       n = at >= centerStart && at < centerStop ? 0 : 1 + i % (mb::LEDS - 1);
     }
-    SEGMENT.setPixelColor(i, toColor(led[n]));
+    SEGMENT.setPixelColor(i, toColor(lit[n]));
   }
 }
 
@@ -173,9 +264,10 @@ template <mb::Kind KIND> void mode_mb() {
   mb::Params p;
   Data *d = begin(p);
   if (!d) { SEGMENT.fill(SEGCOLOR(0)); return; }
+  p.fr = effectFrame(KIND, p);
   mb::RGB led[mb::LEDS];
   mb::Fx(p, d->state, strip.now).draw(KIND, led);
-  paintBand(led, centerStop > centerStart && mb::Fx::isRing(KIND, p));
+  paintBand(led, centerStop > centerStart && mb::Fx::isRing(KIND, p), paintGain(KIND));
 }
 
 // Fill params the same way begin() does, after the caller has allocated and seeded Data.
@@ -183,6 +275,7 @@ void fillParams(mb::Params &p, Data *d) {
   p.sx = SEGMENT.speed;   p.ix = SEGMENT.intensity;
   p.c1 = SEGMENT.custom1; p.c2 = SEGMENT.custom2; p.c3 = SEGMENT.custom3;
   p.o1 = SEGMENT.check1;  p.o2 = SEGMENT.check2;  p.o3 = SEGMENT.check3;
+  p.fr = effectFrame(mb::TWINKLE, p);
   readColors(p, d->roll);
 }
 
@@ -205,7 +298,9 @@ void mode_mb_twinkle() {
   }
   mb::Params p;
   fillParams(p, d);
-  mb::Fx fx(p, d->state, strip.now);
+  const uint16_t frame = frameMsOf(p.fr);
+  const uint32_t held = d->state.started ? d->state.base + (strip.now - d->state.base) / frame * frame : strip.now;
+  mb::Fx fx(p, d->state, held);
   uint16_t ms = 0;
   uint8_t due = fx.twinkleFrames(ms);
   if (reset) {
@@ -221,9 +316,10 @@ void mode_mb_twinkle() {
     }
   }
   const float t = fx.twinkleBlend(ms);
+  const uint8_t gain = paintGain(mb::TWINKLE);
   for (unsigned i = 0; i < SEGLEN; i++) {
     const mb::RGB c = p.o1 ? mb::Fx::blend(pix[i].from, pix[i].to, t) : pix[i].to;
-    SEGMENT.setPixelColor(i, toColor(c));
+    SEGMENT.setPixelColor(i, toColor(scaleRGB(c, gain)));
   }
 }
 
@@ -243,6 +339,7 @@ void mode_mb_wand() {
     uint32_t level = p.c1;
     if ((r & 0xFF) <= p.c2 && in >= start && in - start < tail) level = max<uint32_t>(level, 255 - (in - start) * 255 / tail);
     if (level > 255) level = 255;
+    level = level * showGain(strip.now) / 255;
     SEGMENT.setPixelColor(i, color_blend(BLACK, toColor(p.led[strobeLed(i)]), level));
   }
 }
@@ -308,24 +405,34 @@ class MagicBandUsermod : public Usermod {
     o[F("pal")] = WLED_USERMOD_PALETTE_ID_BASE - paletteSlot();
   }
 
-  // Roles travel with the look. A segment post with no roles clears the previous look.
+  // Roles and show timing travel with the look. A segment post with no roles clears the previous look.
   void readFromJsonState(JsonObject &root) override {
     JsonObject mb = root[F("magicband")];
-    if (!mb.isNull() && mb[F("roles")].is<JsonArray>()) {
+    const bool hasRoles = !mb.isNull() && mb[F("roles")].is<JsonArray>();
+    const bool hasTiming = !mb.isNull() && (mb[F("v0")].is<int>() || mb[F("v1")].is<int>() || mb[F("plays")].is<int>()
+      || mb[F("frame")].is<int>() || mb[F("fade")].is<int>() || mb[F("hold")].is<int>() || mb[F("delay")].is<int>());
+    if (hasRoles) {
       clearRoles();
       for (JsonObject item : mb[F("roles")].as<JsonArray>()) {
         const int id = item[F("id")] | -1;
         if (id < 0 || id >= MAX_NUM_SEGMENTS) continue;
         segRole[id] = parseRole(item[F("role")]);
       }
-      return;
-    }
-    if (!root[F("seg")].isNull()) clearRoles();
+    } else if (!root[F("seg")].isNull()) clearRoles();
+    if (hasTiming) readShowTiming(mb);
+    else if (!root[F("seg")].isNull()) clearShow();
   }
 
   void addToJsonState(JsonObject &root) override {
     JsonObject o = root[F("magicband")];
     if (o.isNull()) o = root.createNestedObject(F("magicband"));
+    if (showPlays) {
+      o[F("plays")] = showPlays;
+      o[F("frame")] = showFrame;
+      o[F("fade")] = showFade;
+      o[F("hold")] = showHold;
+      o[F("delay")] = showDelay;
+    }
     JsonArray roles = o.createNestedArray(F("roles"));
     for (uint8_t id = 0; id < MAX_NUM_SEGMENTS; id++) {
       if (segRole[id] == ROLE_WALK) continue;
