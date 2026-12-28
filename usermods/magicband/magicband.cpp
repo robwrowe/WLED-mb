@@ -2,6 +2,8 @@
 //
 // The band has five LEDs: center, top right, bottom right, bottom left, top left.
 // Stepped shows, where each LED does its own thing, repeat all five along the segment.
+// Twinkle, Candle, and Wand give every pixel its own clock. Pixel i still takes the
+// colour of band LED i % 5, so a five-colour strobe keeps those colours.
 // Ring shows, where the center plays against the ring, put the center on the pixels set as
 // "center" in the usermod settings and the ring on the rest. The effect picks from its own values.
 //
@@ -22,7 +24,8 @@ constexpr uint8_t RANDOM = 31;
 // Strip pixels that act as the band's center LED in ring shows. Equal values turn the split off.
 uint16_t centerStart = 48, centerStop = 94;
 
-struct Data { mb::State state; uint8_t roll[mb::LEDS]; };
+struct Data { mb::State state; uint8_t roll[mb::LEDS]; uint16_t twinkleCount; };
+struct PixelTwinkle { float spark; uint8_t wait; mb::RGB from, to; };
 
 uint32_t toColor(mb::RGB c) { return RGBW32(c.r, c.g, c.b, 0); }
 mb::RGB toRGB(uint32_t c) { return {R(c), G(c), B(c)}; }
@@ -82,13 +85,8 @@ Data *begin(mb::Params &p) {
   return d;
 }
 
-template <mb::Kind KIND> void mode_mb() {
-  mb::Params p;
-  Data *d = begin(p);
-  if (!d) { SEGMENT.fill(SEGCOLOR(0)); return; }
-  mb::RGB led[mb::LEDS];
-  mb::Fx(p, d->state, strip.now).draw(KIND, led);
-  const bool ring = centerStop > centerStart && mb::Fx::isRing(KIND, p);
+// Paint one band frame onto the segment: repeat five LEDs, or split center and ring.
+void paintBand(const mb::RGB *led, bool ring) {
   for (unsigned i = 0; i < SEGLEN; i++) {
     unsigned n = i % mb::LEDS;
     if (ring) {
@@ -96,6 +94,63 @@ template <mb::Kind KIND> void mode_mb() {
       n = at >= centerStart && at < centerStop ? 0 : 1 + i % (mb::LEDS - 1);
     }
     SEGMENT.setPixelColor(i, toColor(led[n]));
+  }
+}
+
+template <mb::Kind KIND> void mode_mb() {
+  mb::Params p;
+  Data *d = begin(p);
+  if (!d) { SEGMENT.fill(SEGCOLOR(0)); return; }
+  mb::RGB led[mb::LEDS];
+  mb::Fx(p, d->state, strip.now).draw(KIND, led);
+  paintBand(led, centerStop > centerStart && mb::Fx::isRing(KIND, p));
+}
+
+// Fill params the same way begin() does, after the caller has allocated and seeded Data.
+void fillParams(mb::Params &p, Data *d) {
+  p.sx = SEGMENT.speed;   p.ix = SEGMENT.intensity;
+  p.c1 = SEGMENT.custom1; p.c2 = SEGMENT.custom2; p.c3 = SEGMENT.custom3;
+  p.o1 = SEGMENT.check1;  p.o2 = SEGMENT.check2;  p.o3 = SEGMENT.check3;
+  readColors(p, d->roll);
+}
+
+// Twinkle and Candle: one clock per segment pixel. Falls back to the five-LED band if RAM is short.
+void mode_mb_twinkle() {
+  const size_t need = sizeof(Data) + sizeof(PixelTwinkle) * SEGLEN;
+  if (!SEGENV.allocateData(need)) {
+    mode_mb<mb::TWINKLE>();
+    return;
+  }
+  Data *d = reinterpret_cast<Data *>(SEGENV.data);
+  PixelTwinkle *pix = reinterpret_cast<PixelTwinkle *>(SEGENV.data + sizeof(Data));
+  const bool reset = SEGENV.call == 0 || d->twinkleCount != SEGLEN;
+  if (reset) {
+    memset(SEGENV.data, 0, need);
+    d->state.rng = hw_random();
+    for (uint8_t &r : d->roll) r = hw_random8(28);
+    d->twinkleCount = SEGLEN;
+  }
+  mb::Params p;
+  fillParams(p, d);
+  mb::Fx fx(p, d->state, strip.now);
+  uint16_t ms = 0;
+  uint8_t due = fx.twinkleFrames(ms);
+  if (reset) {
+    for (unsigned i = 0; i < SEGLEN; i++) {
+      pix[i].to = fx.stepTwinkle(pix[i].spark, pix[i].wait, p.led[i % mb::LEDS]);
+      pix[i].from = pix[i].to;
+    }
+  }
+  while (due--) {
+    for (unsigned i = 0; i < SEGLEN; i++) {
+      pix[i].from = pix[i].to;
+      pix[i].to = fx.stepTwinkle(pix[i].spark, pix[i].wait, p.led[i % mb::LEDS]);
+    }
+  }
+  const float t = fx.twinkleBlend(ms);
+  for (unsigned i = 0; i < SEGLEN; i++) {
+    const mb::RGB c = p.o1 ? mb::Fx::blend(pix[i].from, pix[i].to, t) : pix[i].to;
+    SEGMENT.setPixelColor(i, toColor(c));
   }
 }
 
@@ -114,7 +169,8 @@ void mode_mb_wand() {
     const uint32_t start = (r >> 8) % (slot / 2 + 1);
     uint32_t level = p.c1;
     if ((r & 0xFF) <= p.c2 && in >= start && in - start < tail) level = max<uint32_t>(level, 255 - (in - start) * 255 / tail);
-    SEGMENT.setPixelColor(i, color_blend(BLACK, toColor(p.led[0]), level));
+    if (level > 255) level = 255;
+    SEGMENT.setPixelColor(i, color_blend(BLACK, toColor(p.led[i % mb::LEDS]), level));
   }
 }
 
@@ -148,7 +204,7 @@ class MagicBandUsermod : public Usermod {
 
     first_ = add(&mode_mb<mb::CHASE>, D_CHASE);
     add(&mode_mb<mb::COLOR_MIX>, D_MIX);
-    add(&mode_mb<mb::TWINKLE>, D_TWINKLE);
+    add(&mode_mb_twinkle, D_TWINKLE);
     add(&mode_mb<mb::SHIMMER>, D_SHIMMER);
     add(&mode_mb<mb::HEARTBEAT>, D_HEARTBEAT);
     add(&mode_mb<mb::PULSE>, D_PULSE);

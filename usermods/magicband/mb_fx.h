@@ -68,12 +68,23 @@ class Fx {
     t = clamp01(t);
     return {(uint8_t)(a.r + (b.r - a.r) * t), (uint8_t)(a.g + (b.g - a.g) * t), (uint8_t)(a.b + (b.b - a.b) * t)};
   }
+  static uint8_t scaleChan(uint8_t c, uint8_t s) {
+    const uint8_t v = (uint8_t)((uint16_t)c * s / 255);
+    return v < c ? v : c;                                 // never write above the source colour
+  }
   static RGB scale(RGB c, uint8_t s) {
-    return {(uint8_t)(c.r * s >> 8), (uint8_t)(c.g * s >> 8), (uint8_t)(c.b * s >> 8)};
+    return {scaleChan(c.r, s), scaleChan(c.g, s), scaleChan(c.b, s)};
   }
 
   // A packet byte below 0x80 means twice its value. From 0x80 up it names a live source.
   uint8_t val(uint8_t b) { return b & 0x80 ? get(b & 0x7F) : (uint8_t)(b << 1); }
+  // Chase brightness stays a ceiling: 0-127 dim, FC is full, other live sources do not ramp.
+  uint8_t chaseLevel(uint8_t b) {
+    if (!(b & 0x80)) return (uint8_t)(b << 1);
+    if (b == 0xFC) return 255;
+    if (b == 0xFB) return 1;
+    return 255;
+  }
   uint8_t atLeast1(uint8_t v) { return v ? v : 1; }
 
   uint8_t get(uint8_t r) {
@@ -158,9 +169,7 @@ class Fx {
     return smooth ? mix(stop(i), stop((i + 1) % n), n * pos / 256.0f - i) : stop(i);
   }
 
-  RGB sparkle(uint8_t i) {                                // flash at random, then decay
-    float &v = s_.spark[i];
-    uint8_t &wait = s_.sparkWait[i];
+  RGB sparkleSlot(float &v, uint8_t &wait, RGB color) {   // flash at random, then decay
     if (v < 0.05f && !wait) {
       if (rnd(128) < atLeast1(val(p_.sx))) { wait = 255; v = 1; }
     } else if (wait && wait < 255) wait--;             // 255 = still fading
@@ -169,18 +178,20 @@ class Fx {
       v = show * (atLeast1(val(p_.ix)) / 255.0f + 1) * 0.5f;
       if (v < 0.05f) wait = 5;
     }
-    return mix({0, 0, 0}, p_.led[i], show);
+    return mix({0, 0, 0}, color, show);
   }
 
-  RGB candle(uint8_t i) {                                 // drift between the first two colours
-    float &v = s_.spark[i];
+  RGB candleSlot(float &v, uint8_t &wait) {               // drift between the first two colours
     const uint8_t level = atLeast1(val(p_.sx));
     const float rate = (255 - atLeast1(val(p_.ix))) / 255.0f * 0.1f;
     const bool down = rnd(255) < level;
-    if (!s_.sparkWait[i]) { v = ((int)level + (int)rnd(50) - 25) / 255.0f; s_.sparkWait[i] = 1; }
+    if (!wait) { v = ((int)level + (int)rnd(50) - 25) / 255.0f; wait = 1; }
     v = clamp01(v * (1 + (down ? -rate : rate)));
     return mix(p_.led[1], p_.led[0], v);
   }
+
+  RGB sparkle(uint8_t i) { return sparkleSlot(s_.spark[i], s_.sparkWait[i], p_.led[i]); }
+  RGB candle(uint8_t i) { return candleSlot(s_.spark[i], s_.sparkWait[i]); }
 
   static uint16_t frameMs(uint8_t code) {                 // top two bits of the show's v1 byte
     static const uint16_t MS[4] = {50, 100, 250, 500};
@@ -210,7 +221,7 @@ class Fx {
     for (uint8_t i = 0; i < LEDS; i++) r_[0x15 + i] = i;
     uint8_t level = 255;
     switch (kind) {
-      case CHASE: level = val(p_.ix); break;
+      case CHASE: level = chaseLevel(p_.ix); break;
       case HEARTBEAT:
         r_[0x3D] = p_.c3; r_[0x3E] = p_.sx;
         r_[0x32] = 0xF0; r_[0x34] = p_.ix; r_[0x35] = p_.c1;
@@ -274,24 +285,46 @@ class Fx {
     return true;
   }
 
-  void draw(Kind kind, RGB *out) {
-    if (!s_.started) {
-      s_.started = true;
-      s_.base = s_.frameAt = s_.spinAt = now_;
-      s_.walk = 0.5f;
-      for (uint8_t i = 0; i < LEDS; i++) s_.order[i] = i;
-      if (kind == TWINKLE) { frame(kind, s_.from); memcpy(s_.to, s_.from, sizeof s_.to); }
-    }
-    if (kind != TWINKLE) { frame(kind, out); return; }
+  void prepare() {
+    if (s_.started) return;
+    s_.started = true;
+    s_.base = s_.frameAt = s_.spinAt = now_;
+    s_.walk = 0.5f;
+    for (uint8_t i = 0; i < LEDS; i++) s_.order[i] = i;
+  }
 
-    // Twinkles advance once per band frame, so their rate depends on the frame time.
-    const uint16_t ms = frameMs(p_.c3);
+  // Twinkles advance once per band frame, so their rate depends on the frame time.
+  uint8_t twinkleFrames(uint16_t &ms) {
+    prepare();
+    ms = frameMs(p_.c3);
     uint32_t due = (now_ - s_.frameAt) / ms;
     s_.frameAt += due * ms;
     if (due > 8) due = 8;
+    return (uint8_t)due;
+  }
+
+  float twinkleBlend(uint16_t ms) const {
+    return p_.o1 ? (float)(now_ - s_.frameAt) / ms : 1.0f;
+  }
+
+  RGB stepTwinkle(float &spark, uint8_t &wait, RGB color) {
+    return p_.o2 ? candleSlot(spark, wait) : sparkleSlot(spark, wait, color);
+  }
+
+  static RGB blend(RGB a, RGB b, float t) { return mix(a, b, t); }
+
+  void draw(Kind kind, RGB *out) {
+    const bool fresh = !s_.started;
+    prepare();
+    if (fresh && kind == TWINKLE) { frame(kind, s_.from); memcpy(s_.to, s_.from, sizeof s_.to); }
+    if (kind != TWINKLE) { frame(kind, out); return; }
+
+    uint16_t ms = 0;
+    uint8_t due = twinkleFrames(ms);
     while (due--) { memcpy(s_.from, s_.to, sizeof s_.from); frame(kind, s_.to); }
+    const float t = twinkleBlend(ms);
     for (uint8_t i = 0; i < LEDS; i++)
-      out[i] = p_.o1 ? mix(s_.from[i], s_.to[i], (float)(now_ - s_.frameAt) / ms) : s_.to[i];
+      out[i] = p_.o1 ? mix(s_.from[i], s_.to[i], t) : s_.to[i];
   }
 };
 
