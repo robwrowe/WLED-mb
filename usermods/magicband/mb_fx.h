@@ -332,7 +332,7 @@ class Fx {
   }
 
   float twinkleBlend(uint16_t ms) const {
-    return p_.o1 ? (float)(now_ - s_.frameAt) / ms : 1.0f;
+    return (float)(now_ - s_.frameAt) / ms;
   }
 
   RGB stepTwinkle(float &spark, uint8_t &wait, RGB color) {
@@ -340,6 +340,14 @@ class Fx {
   }
 
   static RGB blend(RGB a, RGB b, float t) { return mix(a, b, t); }
+
+  // Square, noise, and chase stay on the band frame. A sine or ramp can move between frames.
+  bool smoothFade(Kind kind) const {
+    if (kind == PULSE || kind == HEARTBEAT || kind == GRADIENT) return true;
+    if (kind != COLOR_MIX && kind != ALTERNATE) return false;
+    const uint8_t shape = p_.c3 & 0x0F;
+    return shape == 2 || shape == 4 || shape == 5 || shape == 6 || shape == 9;
+  }
 
   void draw(Kind kind, RGB *out) {
     kind_ = kind;
@@ -370,19 +378,33 @@ class Fx {
         frame(kind, s_.held);
       }
       memcpy(out, s_.held, sizeof s_.held);
+      // The band holds each rendered frame. A fade can still travel between those frames.
+      if (smoothFade(kind) && wall > s_.frameAt) {
+        const float t = (float)(wall - s_.frameAt) / (float)holdMs;
+        if (t > 0 && t < 1) {
+          const State saved = s_;
+          RGB next[LEDS];
+          now_ = s_.frameAt + holdMs;
+          syncLoop();
+          frame(kind, next);
+          s_ = saved;
+          for (uint8_t i = 0; i < LEDS; i++) out[i] = mix(s_.held[i], next[i], t);
+        }
+      }
       return;
     }
 
-    now_ = s_.base + (wall - s_.base) / holdMs * holdMs;
+    now_ = s_.base + (wall - s_.base) / holdMs * holdMs;   // advance the decay on the band frame
     syncLoop();
     if (fresh) { frame(kind, s_.from); memcpy(s_.to, s_.from, sizeof s_.to); }
 
     uint16_t ms = 0;
     uint8_t due = twinkleFrames(ms);
     while (due--) { memcpy(s_.from, s_.to, sizeof s_.from); frame(kind, s_.to); }
+    now_ = wall;                                           // then fade between those frames
     const float t = twinkleBlend(ms);
     for (uint8_t i = 0; i < LEDS; i++)
-      out[i] = p_.o1 ? mix(s_.from[i], s_.to[i], t) : s_.to[i];
+      out[i] = mix(s_.from[i], s_.to[i], t);
   }
 };
 

@@ -2,6 +2,8 @@
 
 This WLED 16.1.0 build adds ten MagicBand looks and a `magicband` palette. Stock WLED does not have them. Effect ids move when the built-in effect list changes, so read the ids from the controller before posting a look.
 
+MagicBand looks compensate for WLED color gamma so low levels stay visible and dim fades keep their steps.
+
 The band has five LEDs, in this order: center, top right, bottom right, bottom left, top left.
 
 ## Find the ids
@@ -94,13 +96,13 @@ A value from 0 to 127 means twice that value inside the effect. A value from 128
 
 Color Mix offset 0-5 keeps the four ring LEDs together, so the center and the ring trade colors and the ring stays put. A larger offset steps the blend from one LED to the next. Move also walks the colors. The blend follows the packet wave. Mode 2 is a sine cross-fade.
 
-Band frame is 0 = 50 ms, 1 = 100 ms, 2 = 250 ms, 3 = 500 ms. The look holds each band frame.
+Band frame is 0 = 50 ms, 1 = 100 ms, 2 = 250 ms, 3 = 500 ms. Chase, shimmer, and a square wave hold each band frame. A sine, triangle, or ramp fade keeps moving between those frames. Twinkle decay does the same.
 
 Wave uses the low 5 bits as the shape. Once, Reverse, and Fast are the option bits for Pulse, Color Mix, Alternate, and Gradient.
 
-`magicband.reduceAnimation` true keeps the same effect and lowers peak brightness, twinkle chance, and saturation. Chase is unchanged.
+`magicband.reduceAnimation` true keeps the same effect and colors, and lowers twinkle chance. Chase is unchanged.
 
-`magicband.builtin` 149 (`0x95`) draws the heartbeat effect as a 4895 look. Intensity below 128 with custom 1 at 128 or above cuts on, fades out, and cuts back on. Other 4895 looks cut on for one band frame and stay off for the next three. On the 500 ms frame that is about 500 ms on and 1500 ms off.
+`magicband.builtin` 149 (`0x95`) draws the heartbeat effect as a 4895 look. On 500 ms frames, intensity 128 or above with custom 1 below 128 cuts on for one frame and stays off for the next three. Other 4895 looks cut on and fade out across the 30-frame loop.
 
 A strip of five pixels is the band: pixel 0 is the center and pixels 1-4 are the ring. Outer and inner roles do not fill that strip with one color.
 
@@ -176,10 +178,26 @@ A look can carry the band's show window. Send either the raw timing bytes or the
 | `fade` | 0, 1, 2, or 3 for 0, 0.5, 1, or 2 seconds |
 | `hold` | Same scale as fade |
 | `delay` | Start delay in 20 ms steps, 0-63 |
+| `duration` | On-time in milliseconds. Omit it, or send `0`, to leave the look up |
 
 Decoded fields override the raw bytes. The show runs for the start delay, then 30 frames times the play count, then the hold, then the fade, and ends dark. If `plays` is omitted, the look stays up until the next packet.
 
+`duration` is a wall-clock on-time. When it is greater than 0, the look runs for that many milliseconds after the start delay, then fades or cuts to black. `fade` 0 or omitted cuts to black. `fade` 1, 2, or 3 fades over 0.5, 1, or 2 seconds after the duration ends. `plays` and `hold` stay in the API for packet-style timing and are ignored for that command's on-time.
+
+```json
+{
+  "on": true,
+  "transition": 0,
+  "seg": [{ "id": 0, "fx": 223, "pal": 255, "sx": 64, "ix": 127, "col": [[21, 17, 4], [21, 18, 0]] }],
+  "magicband": { "duration": 3000, "fade": 1 }
+}
+```
+
+A later look command restarts the MagicBand effect from the beginning and restarts the duration timer. Stock WLED effects are left alone.
+
 A body that includes `seg` and leaves out the timing fields clears the window.
+
+`GET /json/state` returns `duration` while a duration window is active.
 
 ## Example
 

@@ -30,13 +30,13 @@ uint16_t centerStart = 48, centerStop = 94;
 constexpr uint8_t ROLE_WALK = 0, ROLE_OUTER = 1, ROLE_INNER = 2, ROLE_LED = 3;
 uint8_t segRole[MAX_NUM_SEGMENTS];
 
-// Show window from the packet timing bytes. plays 0 leaves the look up until the next packet.
+// Show window from the packet timing bytes. plays 0 and duration 0 leave the look up until the next packet.
 uint8_t showPlays = 0, showFrame = 0, showFade = 0, showHold = 0, showDelay = 0;
+uint32_t showDuration = 0;                               // on-time in ms when a duration window is active
 bool showFrameKnown = false, showArmed = false;
 uint32_t showAt = 0;
+constexpr uint8_t MB_LOOKS = 10;                         // chase through wand, one block of effect ids
 constexpr uint8_t STRIP_PEAK = 200;                      // long-strip peak for pulse, mix, and twinkle
-constexpr uint8_t REDUCE_PEAK = 180;                     // peak when magicband.reduceAnimation is on
-constexpr uint8_t REDUCE_SAT = 170;                      // saturation kept when reduceAnimation is on
 constexpr uint8_t BUILTIN_95 = 0x95;                     // 4895 dim/strobe, posted as magicband.builtin
 uint8_t builtinLook = 0;
 bool reduceAnim = false;
@@ -45,6 +45,7 @@ void clearRoles() { memset(segRole, 0, sizeof(segRole)); }
 
 void clearShow() {
   showPlays = showFrame = showFade = showHold = showDelay = 0;
+  showDuration = 0;
   showFrameKnown = showArmed = false;
 }
 
@@ -88,21 +89,27 @@ void readShowTiming(JsonObjectConst mb) {
   if (mb["fade"].is<int>()) showFade = (uint8_t)constrain(mb["fade"].as<int>(), 0, 3);
   if (mb["hold"].is<int>()) showHold = (uint8_t)constrain(mb["hold"].as<int>(), 0, 3);
   if (mb["delay"].is<int>()) showDelay = (uint8_t)constrain(mb["delay"].as<int>(), 0, 63);
+  if (mb["duration"].is<int>()) {
+    const int duration = mb["duration"].as<int>();
+    showDuration = duration <= 0 ? 0 : (uint32_t)duration; // ms; 0 leaves the look up
+  }
   showArmed = false;
 }
 
-// Brightness of the show window: delay, plays, hold, then fade to black.
+// Brightness of the show window: delay, then the on-time, then fade to black.
+// A duration window uses duration ms and ignores plays and hold. Otherwise the plays window applies.
 uint8_t showGain(uint32_t now) {
-  if (!showPlays) return 255;
+  if (!showDuration && !showPlays) return 255;
   if (!showArmed) { showAt = now; showArmed = true; }
   const uint32_t elapsed = now - showAt;
   const uint32_t delay = (uint32_t)showDelay * 20u;
   if (elapsed < delay) return 0;
   const uint32_t t = elapsed - delay;
-  const uint32_t run = 30u * frameMsOf(showFrame) * showPlays + quarterMs(showHold);
+  const uint32_t run = showDuration ? showDuration
+    : 30u * frameMsOf(showFrame) * showPlays + quarterMs(showHold);
   const uint16_t fade = quarterMs(showFade);
   if (t < run) return 255;
-  if (!fade || t >= run + fade) return 0;
+  if (!fade || t - run >= fade) return 0;
   return (uint8_t)(255u - (t - run) * 255u / fade);
 }
 
@@ -122,32 +129,18 @@ uint8_t paintGain(mb::Kind kind) {
   uint8_t gain = showGain(strip.now);
   if (SEGLEN > mb::LEDS && (kind == mb::PULSE || kind == mb::COLOR_MIX || kind == mb::TWINKLE))
     gain = (uint8_t)((uint16_t)gain * STRIP_PEAK / 255);
-  if (reduceAnim && kind != mb::CHASE)
-    gain = (uint8_t)((uint16_t)gain * REDUCE_PEAK / 255);
   return gain;
 }
 
-// Pull a colour toward its own luminance. Hue stays, saturation drops.
-mb::RGB soften(mb::RGB c) {
-  if (!reduceAnim) return c;
-  const uint8_t y = (uint8_t)((c.r * 54u + c.g * 183u + c.b * 19u) >> 8);
-  auto pull = [&](uint8_t v) -> uint8_t {
-    return (uint8_t)(y + ((int)v - (int)y) * REDUCE_SAT / 255);
-  };
-  return {pull(c.r), pull(c.g), pull(c.b)};
-}
-
-// 4895 level. Fade packets post ix 0 and c1 FC. Other 4895 packets cut on for one band frame and off for three.
+// 4895 level. The 500 ms strobe cuts on for one frame and off for three. Other 4895 looks cut on and fade out.
 uint8_t dimLevel(const mb::Params &p, uint32_t base) {
   const uint16_t frame = frameMsOf(p.fr);
   const uint32_t elapsed = strip.now - base;
-  if (p.ix < 128 && p.c1 >= 0x80) {                      // cuts on, fades out, cuts back on
-    const uint32_t cycle = 30u * frame;
-    const uint32_t t = elapsed % cycle;
-    return (uint8_t)(255u - t * 255u / cycle);
-  }
-  // 500 ms frames: about 500 ms on, then 1500 ms off. The hold is the cut.
-  return (elapsed / frame) % 4u == 0 ? 255 : 0;
+  const uint32_t cycle = 30u * frame;
+  if (p.fr == 3 && p.ix >= 0x80 && p.c1 < 0x80)          // 500 ms frames: about 500 ms on, 1500 ms off
+    return (elapsed / frame) % 4u == 0 ? 255 : 0;
+  const uint32_t t = elapsed % cycle;                    // cuts on, fades out across the 30-frame loop
+  return (uint8_t)(255u - t * 255u / cycle);
 }
 
 // Role of the segment being drawn. Unknown ids walk the band.
@@ -209,6 +202,10 @@ struct PixelTwinkle { float spark; uint8_t wait; mb::RGB from, to; };
 uint32_t toColor(mb::RGB c) { return RGBW32(c.r, c.g, c.b, 0); }
 mb::RGB toRGB(uint32_t c) { return {R(c), G(c), B(c)}; }
 
+// WLED show() applies color gamma to the frame buffer. Inverse-gamma MagicBand pixels so dim steps survive that.
+uint32_t paintColor(uint32_t c) { return gamma32inv(c); }
+uint32_t paintColor(mb::RGB c) { return paintColor(toColor(c)); }
+
 int paletteSlot() {
   for (size_t i = 0; i < usermodPalettes.size(); i++) if (usermodPalettes[i].name == PALETTE_NAME) return i;
   return -1;
@@ -268,26 +265,26 @@ Data *begin(mb::Params &p) {
 }
 
 // Paint one band frame onto the segment: one bound LED, a zone, or the repeating five.
-void paintBand(const mb::RGB *led, bool ring, uint8_t gain, bool zone = false, bool tune = true) {
+void paintBand(const mb::RGB *led, bool ring, uint8_t gain, bool zone = false) {
   mb::RGB lit[mb::LEDS];
-  for (uint8_t i = 0; i < mb::LEDS; i++) lit[i] = scaleRGB(tune ? soften(led[i]) : led[i], gain);
+  for (uint8_t i = 0; i < mb::LEDS; i++) lit[i] = scaleRGB(led[i], gain);
   const uint8_t role = currentRole();
   const int ledIndex = boundLed(role);
   if (ledIndex >= 0) {
-    SEGMENT.fill(toColor(lit[ledIndex]));
+    SEGMENT.fill(paintColor(lit[ledIndex]));
     return;
   }
   // A five-pixel strip is the band itself: pixel 0 is the center, pixels 1-4 are the ring.
   if (strip.getLengthTotal() == mb::LEDS) {
     for (unsigned i = 0; i < SEGLEN; i++) {
       const unsigned at = SEGMENT.start + i * SEGMENT.groupLength();
-      if (at < mb::LEDS) SEGMENT.setPixelColor(i, toColor(lit[at]));
+      if (at < mb::LEDS) SEGMENT.setPixelColor(i, paintColor(lit[at]));
     }
     return;
   }
   if (role == ROLE_OUTER || role == ROLE_INNER) {
     if (ring || zone) {
-      SEGMENT.fill(toColor(lit[role == ROLE_INNER ? 0 : 1]));
+      SEGMENT.fill(paintColor(lit[role == ROLE_INNER ? 0 : 1]));
       return;
     }
     ring = false;                                            // chase walks all five along this segment
@@ -298,14 +295,14 @@ void paintBand(const mb::RGB *led, bool ring, uint8_t gain, bool zone = false, b
       const unsigned at = SEGMENT.start + i * SEGMENT.groupLength();
       n = at >= centerStart && at < centerStop ? 0 : 1 + i % (mb::LEDS - 1);
     }
-    SEGMENT.setPixelColor(i, toColor(lit[n]));
+    SEGMENT.setPixelColor(i, paintColor(lit[n]));
   }
 }
 
 template <mb::Kind KIND> void mode_mb() {
   mb::Params p;
   Data *d = begin(p);
-  if (!d) { SEGMENT.fill(SEGCOLOR(0)); return; }
+  if (!d) { SEGMENT.fill(paintColor(SEGCOLOR(0))); return; }
   p.fr = effectFrame(KIND, p);
   if (reduceAnim && KIND == mb::TWINKLE) p.sx = (uint8_t)(p.sx * 2u / 3u);
   mb::RGB led[mb::LEDS];
@@ -314,7 +311,7 @@ template <mb::Kind KIND> void mode_mb() {
     const uint8_t level = dimLevel(p, d->state.base);
     for (uint8_t i = 0; i < mb::LEDS; i++) led[i] = scaleRGB(p.led[i], level);
   }
-  paintBand(led, centerStop > centerStart && mb::Fx::isRing(KIND, p), paintGain(KIND), KIND == mb::TWINKLE, KIND != mb::CHASE);
+  paintBand(led, centerStop > centerStart && mb::Fx::isRing(KIND, p), paintGain(KIND), KIND == mb::TWINKLE);
 }
 
 // Fill params the same way begin() does, after the caller has allocated and seeded Data.
@@ -346,9 +343,7 @@ void mode_mb_twinkle() {
   mb::Params p;
   fillParams(p, d);
   if (reduceAnim) p.sx = (uint8_t)(p.sx * 2u / 3u);
-  const uint16_t frame = frameMsOf(p.fr);
-  const uint32_t held = d->state.started ? d->state.base + (strip.now - d->state.base) / frame * frame : strip.now;
-  mb::Fx fx(p, d->state, held);
+  mb::Fx fx(p, d->state, strip.now);                       // decay steps on the band frame, then blends to now
   uint16_t ms = 0;
   uint8_t due = fx.twinkleFrames(ms);
   if (reset) {
@@ -366,8 +361,8 @@ void mode_mb_twinkle() {
   const float t = fx.twinkleBlend(ms);
   const uint8_t gain = paintGain(mb::TWINKLE);
   for (unsigned i = 0; i < SEGLEN; i++) {
-    const mb::RGB c = p.o1 ? mb::Fx::blend(pix[i].from, pix[i].to, t) : pix[i].to;
-    SEGMENT.setPixelColor(i, toColor(scaleRGB(soften(c), gain)));
+    const mb::RGB c = mb::Fx::blend(pix[i].from, pix[i].to, t);
+    SEGMENT.setPixelColor(i, paintColor(scaleRGB(c, gain)));
   }
 }
 
@@ -378,7 +373,7 @@ uint32_t hash32(uint32_t x) {
 // CD07 wand strobe: every pixel flashes on its own clock. The character is a guess, to tune beside a wand.
 void mode_mb_wand() {
   mb::Params p;
-  if (!begin(p)) { SEGMENT.fill(SEGCOLOR(0)); return; }
+  if (!begin(p)) { SEGMENT.fill(paintColor(SEGCOLOR(0))); return; }
   const uint32_t base = 1600 - p.sx * 6, tail = 20 + p.ix * 4;
   for (unsigned i = 0; i < SEGLEN; i++) {
     const uint32_t seed = hash32(i + 1), slot = base * (180 + (seed & 0x7F)) / 256 + 1;
@@ -388,7 +383,7 @@ void mode_mb_wand() {
     if ((r & 0xFF) <= p.c2 && in >= start && in - start < tail) level = max<uint32_t>(level, 255 - (in - start) * 255 / tail);
     if (level > 255) level = 255;
     level = level * showGain(strip.now) / 255;
-    SEGMENT.setPixelColor(i, color_blend(BLACK, toColor(soften(p.led[strobeLed(i)])), level));
+    SEGMENT.setPixelColor(i, paintColor(color_blend(BLACK, toColor(p.led[strobeLed(i)]), level)));
   }
 }
 
@@ -458,7 +453,8 @@ class MagicBandUsermod : public Usermod {
     JsonObject mb = root[F("magicband")];
     const bool hasRoles = !mb.isNull() && mb[F("roles")].is<JsonArray>();
     const bool hasTiming = !mb.isNull() && (mb[F("v0")].is<int>() || mb[F("v1")].is<int>() || mb[F("plays")].is<int>()
-      || mb[F("frame")].is<int>() || mb[F("fade")].is<int>() || mb[F("hold")].is<int>() || mb[F("delay")].is<int>());
+      || mb[F("frame")].is<int>() || mb[F("fade")].is<int>() || mb[F("hold")].is<int>() || mb[F("delay")].is<int>()
+      || mb[F("duration")].is<int>());
     if (hasRoles) {
       clearRoles();
       for (JsonObject item : mb[F("roles")].as<JsonArray>()) {
@@ -469,16 +465,30 @@ class MagicBandUsermod : public Usermod {
     } else if (!root[F("seg")].isNull()) clearRoles();
     if (hasTiming) readShowTiming(mb);
     else if (!root[F("seg")].isNull()) clearShow();
+    // A new look that omits duration does not keep the previous duration window.
+    if (!root[F("seg")].isNull() && (mb.isNull() || !mb[F("duration")].is<int>())) showDuration = 0;
     if (!mb.isNull() && mb[F("reduceAnimation")].is<bool>()) reduceAnim = mb[F("reduceAnimation")].as<bool>();
     else if (!root[F("seg")].isNull()) reduceAnim = false;
     if (!mb.isNull() && mb[F("builtin")].is<int>()) builtinLook = (uint8_t)constrain(mb[F("builtin")].as<int>(), 0, 255);
     else if (!root[F("seg")].isNull()) builtinLook = 0;
+    // Stock WLED keeps a running effect when the same fx is posted again. A look post starts it over.
+    if (!root[F("seg")].isNull() && first_ != 255) {
+      for (uint8_t i = 0; i < strip.getSegmentsNum(); i++) {
+        Segment &seg = strip.getSegment(i);
+        if (seg.isActive() && seg.mode >= first_ && seg.mode < first_ + MB_LOOKS) seg.markForReset();
+      }
+    }
   }
 
   void addToJsonState(JsonObject &root) override {
     JsonObject o = root[F("magicband")];
     if (o.isNull()) o = root.createNestedObject(F("magicband"));
-    if (showPlays) {
+    if (showDuration) {
+      o[F("duration")] = showDuration;
+      o[F("fade")] = showFade;
+      o[F("delay")] = showDelay;
+      if (showFrameKnown) o[F("frame")] = showFrame;
+    } else if (showPlays) {
       o[F("plays")] = showPlays;
       o[F("frame")] = showFrame;
       o[F("fade")] = showFade;
