@@ -1,0 +1,9 @@
+; MagicBand ESP32 build: only this usermod, no audioreactive.
+; Copy to platformio_override.ini, or let CI copy this file.
+
+[platformio]
+default_envs = magicband_esp32dev
+
+[env:magicband_esp32dev]
+extends = env:esp32dev
+custom_usermods = magicband

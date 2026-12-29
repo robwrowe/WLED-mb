@@ -1,0 +1,5 @@
+{
+  "name": "magicband",
+  "build": { "libArchive": false },
+  "dependencies": {}
+}
