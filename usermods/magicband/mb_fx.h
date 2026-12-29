@@ -312,12 +312,16 @@ class Fx {
 
   // Two kinds of two-color show. True: the center plays against the ring, whose four LEDs move together.
   // False: each LED is its own step. A Color Mix offset of up to 5 (about 4% of a wave per LED) still reads as a ring.
+  static constexpr uint8_t RING_SPREAD = 5;
   static bool isRing(Kind kind, const Params &p) {
-    if (kind == COLOR_MIX) { if (p.o1 || p.ix > 5) return false; }
+    if (kind == COLOR_MIX) { if (p.o1 || p.ix > RING_SPREAD) return false; }
     else if (kind != HEARTBEAT && kind != PULSE && kind != ALTERNATE) return false;
     for (uint8_t i = 2; i < LEDS; i++) if (memcmp(&p.led[i], &p.led[1], sizeof(RGB))) return false;
     return true;
   }
+
+  // A Color Mix that moves the center/ring pair around the five LEDs is a chase, so its pixels keep their order.
+  static bool isMixChase(const Params &p) { return p.o1 && p.ix <= RING_SPREAD; }
 
   void prepare() {
     if (s_.started) return;

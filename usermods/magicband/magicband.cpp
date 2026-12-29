@@ -11,6 +11,7 @@
 // splits center from ring on a ring show; a LED index paints that one band LED.
 // Stepped Color Mix, Dot, and Gradient still clock every pixel, and use the bound LED for that pixel's step.
 // A Gradient with offset 0 is a color loop and paints one shared color.
+// A Color Mix that moves with offset 0-5 is a chase and repeats the five band LEDs.
 //
 // Sliders take the packet's own bytes, so a rule can copy a byte straight into one.
 //
@@ -329,14 +330,15 @@ uint32_t segmentSeed() {
   return hash32(((uint32_t)strip.getCurrSegmentId() << 16) | SEGMENT.start);
 }
 
-// Stepped Color Mix: every pixel mixes on its own clock. Ring fades and a five-pixel band keep the grouped look.
+// Stepped Color Mix: every pixel mixes on its own clock. Ring fades, moving chases, and a five-pixel band
+// keep the grouped look.
 void mode_mb_mix() {
   mb::Params p;
   Data *d = begin(p);
   if (!d) { SEGMENT.fill(paintColor(SEGCOLOR(0))); return; }
   p.fr = effectFrame(mb::COLOR_MIX, p);
   mb::Fx fx(p, d->state, strip.now);
-  if (strip.getLengthTotal() == mb::LEDS || mb::Fx::isRing(mb::COLOR_MIX, p)) {
+  if (strip.getLengthTotal() == mb::LEDS || mb::Fx::isRing(mb::COLOR_MIX, p) || mb::Fx::isMixChase(p)) {
     mb::RGB led[mb::LEDS];
     fx.draw(mb::COLOR_MIX, led);
     paintBand(led, centerStop > centerStart && mb::Fx::isRing(mb::COLOR_MIX, p), paintGain(mb::COLOR_MIX));
