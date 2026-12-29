@@ -1,6 +1,6 @@
 # MagicBand effects
 
-This WLED 16.1.0 build adds ten MagicBand looks and a `magicband` palette. Stock WLED does not have them. Effect ids move when the built-in effect list changes, so read the ids from the controller before posting a look.
+This WLED 16.1.0 build adds eleven MagicBand looks and a `magicband` palette. Stock WLED does not have them. Effect ids move when the built-in effect list changes, so read the ids from the controller before posting a look.
 
 MagicBand looks compensate for WLED color gamma so low levels stay visible and dim fades keep their steps.
 
@@ -30,8 +30,11 @@ Use those two numbers. On this build they are typically 223 and 255. Another use
 | 7 | MB Gradient | 230 |
 | 8 | MB Dot | 231 |
 | 9 | MB Wand | 232 |
+| 10 | MB Solid | 233 |
 
 `fx` = `firstFx` + offset.
+
+Stock WLED Solid reads `col` as RGB. Palette-number posts must use MB Solid, not effect 0.
 
 ## Colors
 
@@ -92,11 +95,16 @@ A value from 0 to 127 means twice that value inside the effect. A value from 128
 | Alternate | period | low level | | | wave | Reverse, Fast |
 | Gradient | period | offset per LED | gradient | band frame | wave | Move, Smooth, Reverse |
 | Dot | steps | spacing | | | | |
-| Wand | rate | tail | glow | density | | |
+| Wand | rate | tail | glow | density | |
+| Solid | | | | | | |
 
 Color Mix offset 0-5 keeps the four ring LEDs together, so the center and the ring trade colors and the ring stays put. A larger offset steps the blend from one LED to the next. Move also walks the colors. The blend follows the packet wave. Mode 2 is a sine cross-fade.
 
 On a strip longer than five pixels, a stepped Color Mix gives every pixel its own mix clock, like Twinkle and Wand. Pixel i still follows band LED i % 5, unless a segment role binds that pixel to one LED. A center/ring Color Mix stays grouped. A five-pixel strip still paints the five band LEDs.
+
+On a strip longer than five pixels, Dot gives every pixel its own flash clock the same way. Pixel i still follows band LED i % 5, unless a segment role binds that pixel to one LED. A five-pixel strip still paints the five band LEDs.
+
+On a strip longer than five pixels, Gradient gives every pixel its own gradient clock the same way. Pixel i still follows band LED i % 5, unless a segment role binds that pixel to one LED. A five-pixel strip still paints the five band LEDs.
 
 Band frame is 0 = 50 ms, 1 = 100 ms, 2 = 250 ms, 3 = 500 ms. Chase, shimmer, and a square wave hold each band frame. A sine, triangle, or ramp fade keeps moving between those frames. Twinkle decay does the same.
 
@@ -139,15 +147,15 @@ A look can give each segment a role. Send the roles with the look:
 | Role | Meaning |
 |------|---------|
 | `all` or `walk` | Default. The segment walks the five LEDs |
-| `outer` | Ring color on a ring look or on twinkle. Chase still walks all five colors |
-| `inner` or `center` | Center color on a ring look or on twinkle. Chase still walks all five colors |
+| `outer` | Ring color on a ring look, Solid, or twinkle. Chase still walks all five colors |
+| `inner` or `center` | Center color on a ring look, Solid, or twinkle. Chase still walks all five colors |
 | `0` or `band0` | LED 0, center |
 | `1`, `topRight`, or `band1` | LED 1 |
 | `2`, `bottomRight`, or `band2` | LED 2 |
 | `3`, `bottomLeft`, or `band3` | LED 3 |
 | `4`, `topLeft`, or `band4` | LED 4 |
 
-`id` is the WLED segment id. Several segments may share a role. A bound segment fills with that one LED. Twinkle, Wand, and stepped Color Mix still paint every pixel, using that LED's colors.
+`id` is the WLED segment id. Several segments may share a role. A bound segment fills with that one LED. Twinkle, Wand, Dot, Gradient, and stepped Color Mix still paint every pixel, using that LED's colors.
 
 A body that includes `seg` and leaves out `magicband.roles` clears the roles. Send the roles on every look that needs them. `GET /json/state` returns the roles that are not `all`.
 
@@ -195,7 +203,7 @@ Decoded fields override the raw bytes. The show runs for the start delay, then 3
 }
 ```
 
-A later look command restarts the MagicBand effect from the beginning and restarts the duration timer. Stock WLED effects are left alone.
+A later look command restarts the MagicBand effect from the beginning and restarts the duration timer. Stock WLED effects are left alone. The reset covers `firstFx` through `firstFx + 10`.
 
 A body that includes `seg` and leaves out the timing fields clears the window.
 
@@ -226,3 +234,35 @@ POST /json/state
 ```
 
 This posts no roles, so the segment walks the five colors. Add `magicband.roles` when each segment should show one LED or one zone.
+
+Hold one palette color on the whole strip. `fx` is `firstFx + 10`.
+
+```json
+{
+  "on": true,
+  "transition": 0,
+  "seg": [{
+    "id": 0,
+    "fx": 233,
+    "pal": 255,
+    "col": [[21, 255, 255], [255, 255, 255], [255, 255, 255]]
+  }],
+  "magicband": { "roles": [] }
+}
+```
+
+Five palette colors, one per band LED. Bind each segment to roles `0` through `4`, or leave roles empty on a five-pixel strip.
+
+```json
+{
+  "on": true,
+  "transition": 0,
+  "seg": [{
+    "id": 0,
+    "fx": 233,
+    "pal": 255,
+    "col": [[7, 7, 17], [7, 17, 255], [255, 255, 255]]
+  }],
+  "magicband": { "roles": [] }
+}
+```

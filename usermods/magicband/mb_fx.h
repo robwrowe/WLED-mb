@@ -344,6 +344,42 @@ class Fx {
   uint32_t heldAt() const { return s_.frameAt; }
   uint8_t spinStep() const { return s_.step; }
 
+  // Dot for one band LED at time `at`. `phase` offsets the 100 ms step so each pixel can flash alone.
+  RGB dotAt(uint32_t at, uint8_t ledIndex, uint8_t phase) {
+    const State saved = s_;
+    const uint32_t savedNow = now_;
+    kind_ = DOT;
+    prepare();
+    now_ = at;
+    const uint8_t k = atLeast1(val(p_.sx));
+    const uint8_t step = (uint8_t)(((now_ - s_.base) / 100u + phase) % k);
+    const uint8_t slot = (uint8_t)(((val(p_.ix) >> 4) * ledIndex) % k);
+    const RGB c = p_.led[step == slot ? 0 : 1];
+    s_ = saved;
+    now_ = savedNow;
+    return c;
+  }
+
+  // Gradient for one band LED at time `at`. `phase` offsets the wave. `seed` isolates a random period.
+  RGB gradientAt(uint32_t at, uint8_t ledIndex, uint8_t phase, uint64_t seed) {
+    const State saved = s_;
+    const uint32_t savedNow = now_;
+    kind_ = GRADIENT;
+    prepare();
+    now_ = at;
+    syncLoop();
+    if (seed) s_.rng = seed;
+    r_[0x40] = r_[0x44] = r_[0x49] = 0x7F;
+    r_[0x4B] = 0x40; r_[0x0A] = 0x10;
+    for (uint8_t i = 0; i < LEDS; i++) r_[0x15 + i] = i;
+    r_[0x46] = p_.c3 | (p_.o3 ? 0x40 : 0); r_[0x47] = p_.sx; r_[0x4A] = phase;
+    const uint8_t w = get(0x74);
+    const RGB c = gradient(p_.c1, w + val(p_.ix) * ledIndex, p_.o2);
+    s_ = saved;
+    now_ = savedNow;
+    return c;
+  }
+
   // Color Mix for one band LED at time `at`. `phase` offsets the wave. `seed` isolates a random period.
   RGB colorMixAt(uint32_t at, uint8_t ledIndex, uint8_t phase, uint64_t seed) {
     const State saved = s_;

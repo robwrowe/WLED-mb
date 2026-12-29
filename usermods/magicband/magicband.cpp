@@ -1,14 +1,14 @@
 // WLED usermod: MagicBand+ looks as separate effects, and a "magicband" palette.
 //
 // The band has five LEDs: center, top right, bottom right, bottom left, top left.
-// Chase, Gradient, and Dot repeat the five band LEDs along the segment.
-// Twinkle, Candle, Wand, and stepped Color Mix give every pixel its own clock. Pixel i still takes the
+// Solid and Chase repeat the five band LEDs along the segment.
+// Twinkle, Candle, Wand, Dot, Gradient, and stepped Color Mix give every pixel its own clock. Pixel i still takes the
 // colour of band LED i % 5, so a five-colour strobe keeps those colours.
 // Ring shows, where the center plays against the ring, put the center on the pixels set as
 // "center" in the usermod settings and the ring on the rest. The effect picks from its own values.
 // A look can also give each segment a role: outer or inner walks five colors on a chase and
 // splits center from ring on a ring show; a LED index paints that one band LED.
-// Stepped Color Mix still clocks every pixel, and uses the bound LED for that pixel's mix.
+// Stepped Color Mix, Dot, and Gradient still clock every pixel, and use the bound LED for that pixel's step.
 //
 // Sliders take the packet's own bytes, so a rule can copy a byte straight into one.
 //
@@ -36,7 +36,7 @@ uint8_t showPlays = 0, showFrame = 0, showFade = 0, showHold = 0, showDelay = 0;
 uint32_t showDuration = 0;                               // on-time in ms when a duration window is active
 bool showFrameKnown = false, showArmed = false;
 uint32_t showAt = 0;
-constexpr uint8_t MB_LOOKS = 10;                         // chase through wand, one block of effect ids
+constexpr uint8_t MB_LOOKS = 11;                         // chase through solid, one block of effect ids
 constexpr uint8_t STRIP_PEAK = 200;                      // long-strip peak for pulse, mix, and twinkle
 constexpr uint8_t BUILTIN_95 = 0x95;                     // 4895 dim/strobe, posted as magicband.builtin
 uint8_t builtinLook = 0;
@@ -350,6 +350,62 @@ void mode_mb_mix() {
   }
 }
 
+// Dot: every pixel flashes on its own clock. A five-pixel band keeps the grouped chase.
+void mode_mb_dot() {
+  mb::Params p;
+  Data *d = begin(p);
+  if (!d) { SEGMENT.fill(paintColor(SEGCOLOR(0))); return; }
+  p.fr = effectFrame(mb::DOT, p);
+  mb::Fx fx(p, d->state, strip.now);
+  if (strip.getLengthTotal() == mb::LEDS) {
+    mb::RGB led[mb::LEDS];
+    fx.draw(mb::DOT, led);
+    paintBand(led, false, paintGain(mb::DOT));
+    return;
+  }
+  mb::RGB held[mb::LEDS];
+  fx.draw(mb::DOT, held);                                  // hold the band frame, then step each pixel from that time
+  const uint32_t heldAt = fx.heldAt();
+  const uint8_t gain = paintGain(mb::DOT);
+  for (unsigned i = 0; i < SEGLEN; i++) {
+    const uint8_t ledIndex = strobeLed(i);
+    const uint8_t phase = (uint8_t)hash32(i + 1);
+    const mb::RGB c = fx.dotAt(heldAt, ledIndex, phase);
+    SEGMENT.setPixelColor(i, paintColor(scaleRGB(c, gain)));
+  }
+}
+
+// Gradient: every pixel walks the gradient on its own clock. A five-pixel band keeps the grouped look.
+void mode_mb_gradient() {
+  mb::Params p;
+  Data *d = begin(p);
+  if (!d) { SEGMENT.fill(paintColor(SEGCOLOR(0))); return; }
+  p.fr = effectFrame(mb::GRADIENT, p);
+  mb::Fx fx(p, d->state, strip.now);
+  if (strip.getLengthTotal() == mb::LEDS) {
+    mb::RGB led[mb::LEDS];
+    fx.draw(mb::GRADIENT, led);
+    paintBand(led, false, paintGain(mb::GRADIENT));
+    return;
+  }
+  mb::RGB held[mb::LEDS];
+  fx.draw(mb::GRADIENT, held);                             // hold the band frame, then walk each pixel from that time
+  const uint32_t heldAt = fx.heldAt();
+  const uint16_t holdMs = frameMsOf(p.fr);
+  const bool fade = fx.smoothFade(mb::GRADIENT) && strip.now > heldAt;
+  const float t = fade ? (float)(strip.now - heldAt) / (float)holdMs : 0;
+  const uint8_t gain = paintGain(mb::GRADIENT);
+  for (unsigned i = 0; i < SEGLEN; i++) {
+    uint8_t ledIndex = strobeLed(i);
+    if (p.o1) ledIndex = (uint8_t)((ledIndex + fx.spinStep()) % mb::LEDS);
+    const uint32_t seed = hash32(i + 1);
+    const uint8_t phase = (uint8_t)seed;
+    mb::RGB c = fx.gradientAt(heldAt, ledIndex, phase, seed);
+    if (t > 0 && t < 1) c = mb::Fx::blend(c, fx.gradientAt(heldAt + holdMs, ledIndex, phase, seed), t);
+    SEGMENT.setPixelColor(i, paintColor(scaleRGB(c, gain)));
+  }
+}
+
 // Fill params the same way begin() does, after the caller has allocated and seeded Data.
 void fillParams(mb::Params &p, Data *d) {
   p.sx = SEGMENT.speed;   p.ix = SEGMENT.intensity;
@@ -402,6 +458,15 @@ void mode_mb_twinkle() {
   }
 }
 
+// Static band colors. Inner and outer fill like a ring look. Bound LEDs fill. Role all repeats the five.
+void mode_mb_solid() {
+  mb::Params p;
+  if (!begin(p)) { SEGMENT.fill(paintColor(SEGCOLOR(0))); return; }
+  const uint8_t role = currentRole();
+  const bool ring = role == ROLE_OUTER || role == ROLE_INNER;
+  paintBand(p.led, ring, showGain(strip.now));
+}
+
 // CD07 wand strobe: every pixel flashes on its own clock. The character is a guess, to tune beside a wand.
 void mode_mb_wand() {
   mb::Params p;
@@ -429,6 +494,7 @@ const char D_ALTERNATE[] PROGMEM = "MB Alternate@Period,Low level,,,Wave,,Revers
 const char D_GRADIENT[]  PROGMEM = "MB Gradient@Period,Offset per LED,Gradient,Band frame,Wave,Move,Smooth,Reverse;!,!,!;!;1;sx=20,ix=0,c1=128,c2=1,c3=6,o1=0,o2=1,o3=0";
 const char D_DOT[]       PROGMEM = "MB Dot@Steps,Spacing;!,!,!;!;1;sx=3,ix=64";
 const char D_WAND[]      PROGMEM = "MB Wand@Rate,Tail,Glow,Density;!,!,!;!;1;sx=190,ix=60,c1=0,c2=170";
+const char D_SOLID[]     PROGMEM = "MB Solid@;!,!,!;!;1";
 
 }  // namespace
 
@@ -454,9 +520,10 @@ class MagicBandUsermod : public Usermod {
     add(&mode_mb<mb::HEARTBEAT>, D_HEARTBEAT);
     add(&mode_mb<mb::PULSE>, D_PULSE);
     add(&mode_mb<mb::ALTERNATE>, D_ALTERNATE);
-    add(&mode_mb<mb::GRADIENT>, D_GRADIENT);
-    add(&mode_mb<mb::DOT>, D_DOT);
+    add(&mode_mb_gradient, D_GRADIENT);
+    add(&mode_mb_dot, D_DOT);
     add(&mode_mb_wand, D_WAND);
+    add(&mode_mb_solid, D_SOLID);
   }
   void loop() override {}
 
