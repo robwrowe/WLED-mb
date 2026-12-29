@@ -127,7 +127,7 @@ class Fx {
   // The band plays one pre-rendered 30-frame loop, so a random wave repeats that loop.
   void syncLoop() {
     prepare();
-    const uint32_t loop = (now_ - s_.base) / (30u * frameMs(p_.fr));
+    const uint32_t loop = (now_ - s_.base) / loopMs();
     if (loop == s_.waveLoop) return;
     s_.rng = s_.loopSeed;
     s_.waveLoop = loop;
@@ -139,8 +139,7 @@ class Fx {
     const uint8_t mode = r_[at], period = val(r_[at + 1]);
     // The band renders 30 frames, then plays that loop again. The wave restarts with that loop,
     // so a cycle that has not finished cuts back to its start.
-    const uint32_t loopMs = 30u * frameMs(p_.fr);
-    const uint32_t elapsed = (now_ - s_.base) % loopMs;
+    const uint32_t elapsed = (now_ - s_.base) % loopMs();
     uint32_t span = periodMs(period, mode & 0x20);
     // This Color Mix period byte lands on 800 ms. The bench cycle is about 150 ms longer.
     if (kind_ == COLOR_MIX && !(mode & 0x20) && span == 800) span += 150;
@@ -227,6 +226,7 @@ class Fx {
     static const uint16_t MS[4] = {50, 100, 250, 500};
     return MS[code & 3];
   }
+  uint32_t loopMs() const { return 30u * frameMs(p_.fr); } // length of the rendered 30-frame loop
 
   // Move every colour one place per step. The band only moves on a frame, so steps round up to one.
   void spin(RGB *out, uint8_t stepByte, uint8_t frameCode, bool shuffle) {
@@ -406,6 +406,13 @@ class Fx {
   static RGB blend(RGB a, RGB b, float t) { return mix(a, b, t); }
 
   uint32_t heldAt() const { return s_.frameAt; }
+
+  // Time a smoothed fade travels toward from the held frame. The last frame of a loop stops just
+  // short of the restart, so a finished fade does not ramp back up before the loop cuts or ends.
+  uint32_t fadeTarget() const {
+    const uint32_t next = s_.frameAt + frameMs(p_.fr);
+    return (next - s_.base) % loopMs() ? next : next - 1;
+  }
   uint8_t spinStep() const { return s_.step; }
 
   // Dot for one band LED at time `at`. `phase` offsets the 100 ms step so each pixel can flash alone.
@@ -510,7 +517,7 @@ class Fx {
         if (t > 0 && t < 1) {
           const State saved = s_;
           RGB next[LEDS];
-          now_ = s_.frameAt + holdMs;
+          now_ = fadeTarget();
           syncLoop();
           frame(kind, next);
           s_ = saved;

@@ -348,6 +348,7 @@ void mode_mb_mix() {
   fx.draw(mb::COLOR_MIX, held);                            // hold the band frame, then mix each pixel from that time
   const uint32_t heldAt = fx.heldAt();
   const uint16_t holdMs = frameMsOf(p.fr);
+  const uint32_t fadeTo = fx.fadeTarget();
   const bool fade = fx.smoothFade(mb::COLOR_MIX) && strip.now > heldAt;
   const float t = fade ? (float)(strip.now - heldAt) / (float)holdMs : 0;
   const uint8_t gain = paintGain(mb::COLOR_MIX);
@@ -358,7 +359,7 @@ void mode_mb_mix() {
     const uint32_t seed = hash32(seedBase + i + 1);
     const uint8_t phase = (uint8_t)seed;
     mb::RGB c = fx.colorMixAt(heldAt, ledIndex, phase, seed);
-    if (t > 0 && t < 1) c = mb::Fx::blend(c, fx.colorMixAt(heldAt + holdMs, ledIndex, phase, seed), t);
+    if (t > 0 && t < 1) c = mb::Fx::blend(c, fx.colorMixAt(fadeTo, ledIndex, phase, seed), t);
     SEGMENT.setPixelColor(i, paintColor(scaleRGB(c, gain)));
   }
 }
@@ -408,6 +409,7 @@ void mode_mb_gradient() {
   fx.draw(mb::GRADIENT, held);                             // hold the band frame, then walk each pixel from that time
   const uint32_t heldAt = fx.heldAt();
   const uint16_t holdMs = frameMsOf(p.fr);
+  const uint32_t fadeTo = fx.fadeTarget();
   const bool fade = fx.smoothFade(mb::GRADIENT) && strip.now > heldAt;
   const float t = fade ? (float)(strip.now - heldAt) / (float)holdMs : 0;
   const uint8_t gain = paintGain(mb::GRADIENT);
@@ -418,7 +420,7 @@ void mode_mb_gradient() {
     const uint32_t seed = hash32(seedBase + i + 1);
     const uint8_t phase = (uint8_t)seed;
     mb::RGB c = fx.gradientAt(heldAt, ledIndex, phase, seed);
-    if (t > 0 && t < 1) c = mb::Fx::blend(c, fx.gradientAt(heldAt + holdMs, ledIndex, phase, seed), t);
+    if (t > 0 && t < 1) c = mb::Fx::blend(c, fx.gradientAt(fadeTo, ledIndex, phase, seed), t);
     SEGMENT.setPixelColor(i, paintColor(scaleRGB(c, gain)));
   }
 }

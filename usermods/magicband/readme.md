@@ -124,7 +124,7 @@ When a post has a `magicband` object and an entry in its `seg` array sets `fx` t
 
 A strip of five pixels is the band: pixel 0 is the center and pixels 1-4 are the ring. Outer and inner roles do not fill that strip with one color.
 
-The band renders 30 frames and plays that loop again. A wave that has not finished its cycle cuts back to the start of the loop. A random period is read once for each frame, and the random sequence repeats with the loop, except for Twinkle and Candle on a long strip.
+The band renders 30 frames and plays that loop again. A wave that has not finished its cycle cuts back to the start of the loop. Smoothing on the last frame follows the wave to the end of that loop, so a fade that has gone dark stays dark until the loop restarts or the show ends. A random period is read once for each frame, and the random sequence repeats with the loop, except for Twinkle and Candle on a long strip.
 
 ## Segment roles
 
