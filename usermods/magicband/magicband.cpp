@@ -4,11 +4,13 @@
 // Solid and Chase repeat the five band LEDs along the segment.
 // Twinkle, Candle, Wand, Dot, Gradient, and stepped Color Mix give every pixel its own clock. Pixel i still takes the
 // colour of band LED i % 5, so a five-colour strobe keeps those colours.
+// On a long strip Twinkle staggers its pixels and varies each flash, so the strip does not pulse as one.
 // Ring shows, where the center plays against the ring, put the center on the pixels set as
 // "center" in the usermod settings and the ring on the rest. The effect picks from its own values.
 // A look can also give each segment a role: outer or inner walks five colors on a chase and
 // splits center from ring on a ring show; a LED index paints that one band LED.
 // Stepped Color Mix, Dot, and Gradient still clock every pixel, and use the bound LED for that pixel's step.
+// A Gradient with offset 0 is a color loop and paints one shared color.
 //
 // Sliders take the packet's own bytes, so a rule can copy a byte straight into one.
 //
@@ -39,6 +41,8 @@ uint32_t showAt = 0;
 constexpr uint8_t MB_LOOKS = 11;                         // chase through solid, one block of effect ids
 constexpr uint8_t STRIP_PEAK = 200;                      // long-strip peak for pulse, mix, and twinkle
 constexpr uint8_t BUILTIN_95 = 0x95;                     // 4895 dim/strobe, posted as magicband.builtin
+// The 4895 strobe program 5B F0 FB 14 as posted to Heartbeat. No captured 4894 program uses this peak.
+constexpr uint8_t STROBE_PERIOD = 0x80, STROBE_PEAK = 0xFB, STROBE_WIDTH = 0x14;
 uint8_t builtinLook = 0;
 bool reduceAnim = false;
 
@@ -197,8 +201,9 @@ uint8_t strobeLed(unsigned i) {
   return (uint8_t)(i % mb::LEDS);
 }
 
-struct Data { mb::State state; uint8_t roll[mb::LEDS]; uint16_t twinkleCount; };
+struct Data { mb::State state; uint8_t roll[mb::LEDS]; bool freeSpark; uint16_t twinkleCount; };
 struct PixelTwinkle { float spark; uint8_t wait; mb::RGB from, to; };
+static_assert(sizeof(mb::StripSpark) <= sizeof(PixelTwinkle), "StripSpark shares the PixelTwinkle buffer");
 
 uint32_t toColor(mb::RGB c) { return RGBW32(c.r, c.g, c.b, 0); }
 mb::RGB toRGB(uint32_t c) { return {R(c), G(c), B(c)}; }
@@ -319,6 +324,11 @@ uint32_t hash32(uint32_t x) {
   x ^= x >> 16; x *= 0x45D9F3Bu; x ^= x >> 16; x *= 0x45D9F3Bu; return x ^ (x >> 16);
 }
 
+// Seed base for the segment being drawn, so pixel i of one segment does not copy pixel i of another.
+uint32_t segmentSeed() {
+  return hash32(((uint32_t)strip.getCurrSegmentId() << 16) | SEGMENT.start);
+}
+
 // Stepped Color Mix: every pixel mixes on its own clock. Ring fades and a five-pixel band keep the grouped look.
 void mode_mb_mix() {
   mb::Params p;
@@ -339,10 +349,11 @@ void mode_mb_mix() {
   const bool fade = fx.smoothFade(mb::COLOR_MIX) && strip.now > heldAt;
   const float t = fade ? (float)(strip.now - heldAt) / (float)holdMs : 0;
   const uint8_t gain = paintGain(mb::COLOR_MIX);
+  const uint32_t seedBase = segmentSeed();
   for (unsigned i = 0; i < SEGLEN; i++) {
     uint8_t ledIndex = strobeLed(i);
     if (p.o1) ledIndex = (uint8_t)((ledIndex + fx.spinStep()) % mb::LEDS);
-    const uint32_t seed = hash32(i + 1);
+    const uint32_t seed = hash32(seedBase + i + 1);
     const uint8_t phase = (uint8_t)seed;
     mb::RGB c = fx.colorMixAt(heldAt, ledIndex, phase, seed);
     if (t > 0 && t < 1) c = mb::Fx::blend(c, fx.colorMixAt(heldAt + holdMs, ledIndex, phase, seed), t);
@@ -367,22 +378,25 @@ void mode_mb_dot() {
   fx.draw(mb::DOT, held);                                  // hold the band frame, then step each pixel from that time
   const uint32_t heldAt = fx.heldAt();
   const uint8_t gain = paintGain(mb::DOT);
+  const uint32_t seedBase = segmentSeed();
   for (unsigned i = 0; i < SEGLEN; i++) {
     const uint8_t ledIndex = strobeLed(i);
-    const uint8_t phase = (uint8_t)hash32(i + 1);
+    const uint8_t phase = (uint8_t)hash32(seedBase + i + 1);
     const mb::RGB c = fx.dotAt(heldAt, ledIndex, phase);
     SEGMENT.setPixelColor(i, paintColor(scaleRGB(c, gain)));
   }
 }
 
-// Gradient: every pixel walks the gradient on its own clock. A five-pixel band keeps the grouped look.
+// Gradient: every pixel walks the gradient on its own clock. A zero offset is a color loop, where all
+// five band LEDs share one color, so it and a five-pixel band keep the grouped look.
 void mode_mb_gradient() {
   mb::Params p;
   Data *d = begin(p);
   if (!d) { SEGMENT.fill(paintColor(SEGCOLOR(0))); return; }
   p.fr = effectFrame(mb::GRADIENT, p);
   mb::Fx fx(p, d->state, strip.now);
-  if (strip.getLengthTotal() == mb::LEDS) {
+  // Color loop packets also set Move, which changes nothing while every LED matches.
+  if (strip.getLengthTotal() == mb::LEDS || p.ix == 0) {
     mb::RGB led[mb::LEDS];
     fx.draw(mb::GRADIENT, led);
     paintBand(led, false, paintGain(mb::GRADIENT));
@@ -395,10 +409,11 @@ void mode_mb_gradient() {
   const bool fade = fx.smoothFade(mb::GRADIENT) && strip.now > heldAt;
   const float t = fade ? (float)(strip.now - heldAt) / (float)holdMs : 0;
   const uint8_t gain = paintGain(mb::GRADIENT);
+  const uint32_t seedBase = segmentSeed();
   for (unsigned i = 0; i < SEGLEN; i++) {
     uint8_t ledIndex = strobeLed(i);
     if (p.o1) ledIndex = (uint8_t)((ledIndex + fx.spinStep()) % mb::LEDS);
-    const uint32_t seed = hash32(i + 1);
+    const uint32_t seed = hash32(seedBase + i + 1);
     const uint8_t phase = (uint8_t)seed;
     mb::RGB c = fx.gradientAt(heldAt, ledIndex, phase, seed);
     if (t > 0 && t < 1) c = mb::Fx::blend(c, fx.gradientAt(heldAt + holdMs, ledIndex, phase, seed), t);
@@ -424,20 +439,38 @@ void mode_mb_twinkle() {
   }
   Data *d = reinterpret_cast<Data *>(SEGENV.data);
   PixelTwinkle *pix = reinterpret_cast<PixelTwinkle *>(SEGENV.data + sizeof(Data));
-  const bool reset = SEGENV.call == 0 || d->twinkleCount != SEGLEN;
+  const bool band = strip.getLengthTotal() == mb::LEDS;    // a five-pixel strip keeps the band's own twinkle
+  const bool freeSpark = !band && !SEGMENT.check2;
+  const bool reset = SEGENV.call == 0 || d->twinkleCount != SEGLEN || d->freeSpark != freeSpark;
   if (reset) {
     memset(SEGENV.data, 0, need);
     const bool shared = currentRole() != ROLE_WALK;
-    d->state.rng = shared ? 0x4D42u : hw_random();
+    // On a long strip every segment gets its own sequence, so neighbouring bound segments flash apart.
+    if (shared && band) d->state.rng = 0x4D42u;
+    else d->state.rng = ((uint64_t)hash32(strip.getCurrSegmentId() + 1u) << 32) | hw_random();
     for (uint8_t i = 0; i < mb::LEDS; i++) d->roll[i] = shared ? (uint8_t)((i * 5u + 3u) % 28u) : hw_random8(28);
     d->twinkleCount = SEGLEN;
+    d->freeSpark = freeSpark;
   }
   mb::Params p;
   fillParams(p, d);
   if (reduceAnim) p.sx = (uint8_t)(p.sx * 2u / 3u);
   mb::Fx fx(p, d->state, strip.now);                       // decay steps on the band frame, then blends to now
+  if (freeSpark) {
+    // Long-strip twinkle: each pixel runs freely between band frames, with its own start, fade, and rest.
+    mb::StripSpark *sparks = reinterpret_cast<mb::StripSpark *>(SEGENV.data + sizeof(Data));
+    const mb::SparkTiming timing = fx.sparkTiming();
+    const float elapsed = fx.sparkElapsed();
+    const uint8_t gain = paintGain(mb::TWINKLE);
+    for (unsigned i = 0; i < SEGLEN; i++) {
+      if (reset) fx.primeSpark(sparks[i], timing);
+      const mb::RGB c = fx.stepSpark(sparks[i], timing, elapsed, p.led[strobeLed(i)]);
+      SEGMENT.setPixelColor(i, paintColor(scaleRGB(c, gain)));
+    }
+    return;
+  }
   uint16_t ms = 0;
-  uint8_t due = fx.twinkleFrames(ms);
+  uint8_t due = fx.twinkleFrames(ms, band);
   if (reset) {
     for (unsigned i = 0; i < SEGLEN; i++) {
       pix[i].to = fx.stepTwinkle(pix[i].spark, pix[i].wait, p.led[strobeLed(i)]);
@@ -472,8 +505,9 @@ void mode_mb_wand() {
   mb::Params p;
   if (!begin(p)) { SEGMENT.fill(paintColor(SEGCOLOR(0))); return; }
   const uint32_t base = 1600 - p.sx * 6, tail = 20 + p.ix * 4;
+  const uint32_t seedBase = segmentSeed();
   for (unsigned i = 0; i < SEGLEN; i++) {
-    const uint32_t seed = hash32(i + 1), slot = base * (180 + (seed & 0x7F)) / 256 + 1;
+    const uint32_t seed = hash32(seedBase + i + 1), slot = base * (180 + (seed & 0x7F)) / 256 + 1;
     const uint32_t at = strip.now + (seed >> 8) % slot, r = hash32(seed + at / slot), in = at % slot;
     const uint32_t start = (r >> 8) % (slot / 2 + 1);
     uint32_t level = p.c1;
@@ -495,6 +529,19 @@ const char D_GRADIENT[]  PROGMEM = "MB Gradient@Period,Offset per LED,Gradient,B
 const char D_DOT[]       PROGMEM = "MB Dot@Steps,Spacing;!,!,!;!;1;sx=3,ix=64";
 const char D_WAND[]      PROGMEM = "MB Wand@Rate,Tail,Glow,Density;!,!,!;!;1;sx=190,ix=60,c1=0,c2=170";
 const char D_SOLID[]     PROGMEM = "MB Solid@;!,!,!;!;1";
+
+// WLED keeps o1-o3 when a post leaves them out, so one look's option would carry into the next
+// (Pulse "Once" becomes Chase "Shuffle"). Put each omitted option back to the effect's default.
+void resetOmittedOptions(JsonObject elem, Segment &seg) {
+  if (elem["o1"].isNull()) seg.check1 = extractModeDefaults(seg.mode, "o1") > 0;
+  if (elem["o2"].isNull()) seg.check2 = extractModeDefaults(seg.mode, "o2") > 0;
+  if (elem["o3"].isNull()) seg.check3 = extractModeDefaults(seg.mode, "o3") > 0;
+}
+
+// True for the 4895 strobe settings, used when a sender does not post magicband.builtin.
+bool isStrobeLook(const Segment &seg) {
+  return seg.speed == STROBE_PERIOD && seg.intensity == STROBE_PEAK && seg.custom1 == STROBE_WIDTH;
+}
 
 }  // namespace
 
@@ -568,8 +615,23 @@ class MagicBandUsermod : public Usermod {
     if (!root[F("seg")].isNull() && (mb.isNull() || !mb[F("duration")].is<int>())) showDuration = 0;
     if (!mb.isNull() && mb[F("reduceAnimation")].is<bool>()) reduceAnim = mb[F("reduceAnimation")].as<bool>();
     else if (!root[F("seg")].isNull()) reduceAnim = false;
-    if (!mb.isNull() && mb[F("builtin")].is<int>()) builtinLook = (uint8_t)constrain(mb[F("builtin")].as<int>(), 0, 255);
+    const bool hasBuiltin = !mb.isNull() && mb[F("builtin")].is<int>();
+    if (hasBuiltin) builtinLook = (uint8_t)constrain(mb[F("builtin")].as<int>(), 0, 255);
     else if (!root[F("seg")].isNull()) builtinLook = 0;
+    // Only posts that carry a magicband object are treated as complete looks.
+    if (!mb.isNull() && first_ != 255 && root[F("seg")].is<JsonArray>()) {
+      byte index = 0;
+      for (JsonObject elem : root[F("seg")].as<JsonArray>()) {
+        const byte id = elem["id"] | index;                // same id rule as deserializeSegment()
+        index++;
+        const int fx = elem["fx"] | -1;
+        if (id >= strip.getSegmentsNum() || fx < first_ || fx >= first_ + MB_LOOKS) continue;
+        Segment &seg = strip.getSegment(id);
+        if (!seg.isActive() || seg.mode != fx) continue;
+        resetOmittedOptions(elem, seg);
+        if (!hasBuiltin && hasTiming && fx == first_ + mb::HEARTBEAT && isStrobeLook(seg)) builtinLook = BUILTIN_95;
+      }
+    }
     // Stock WLED keeps a running effect when the same fx is posted again. A look post starts it over.
     if (!root[F("seg")].isNull() && first_ != 255) {
       for (uint8_t i = 0; i < strip.getSegmentsNum(); i++) {

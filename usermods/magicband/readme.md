@@ -56,7 +56,7 @@ One number colors every LED. Two numbers set center and ring: the first is the c
 
 Post `"transition": 0`. A transition blends the palette numbers and does not blend the colors.
 
-Any other palette uses ordinary WLED colors. Color 1 is the center and color 2 is the ring.
+Any other palette uses ordinary WLED colors. Color 1 is the center and color 2 is the ring. Palette 2 (`* Color 1`) puts color 1 on every LED, so an RGB solid can run on MB Solid and keep dim values that WLED gamma would round to black. Palettes above 5 give five evenly spaced samples of that palette.
 
 ### Palette
 
@@ -104,9 +104,13 @@ On a strip longer than five pixels, a stepped Color Mix gives every pixel its ow
 
 On a strip longer than five pixels, Dot gives every pixel its own flash clock the same way. Pixel i still follows band LED i % 5, unless a segment role binds that pixel to one LED. A five-pixel strip still paints the five band LEDs.
 
-On a strip longer than five pixels, Gradient gives every pixel its own gradient clock the same way. Pixel i still follows band LED i % 5, unless a segment role binds that pixel to one LED. A five-pixel strip still paints the five band LEDs.
+On a strip longer than five pixels, Gradient with an offset above 0 gives every pixel its own gradient clock the same way. Pixel i still follows band LED i % 5, unless a segment role binds that pixel to one LED. Gradient offset 0 is a color loop: every pixel shows the same color while the hue shifts, with Move on or off. A five-pixel strip still paints the five band LEDs.
 
-Band frame is 0 = 50 ms, 1 = 100 ms, 2 = 250 ms, 3 = 500 ms. Chase, shimmer, and a square wave hold each band frame. A sine, triangle, or ramp fade keeps moving between those frames. Twinkle decay does the same.
+On a strip longer than five pixels, Twinkle starts each pixel at a random point in its cycle and varies the fade and the pause of every flash. The average flash rate and brightness match the band, and the strip does not pulse in waves. Each segment draws its own random sequence, including segments bound to a role, and that sequence does not restart with the 30-frame loop. Candle on a long strip also keeps its own running sequence per segment. A five-pixel strip still twinkles like the band.
+
+Stepped Color Mix, Dot, Gradient, and Wand derive each pixel's clock from both the segment and the pixel's place in it, so several segments running the same look do not copy each other.
+
+Band frame is 0 = 50 ms, 1 = 100 ms, 2 = 250 ms, 3 = 500 ms. Chase, shimmer, and a square wave hold each band frame. A sine, triangle, or ramp fade keeps moving between those frames. Twinkle decay does the same, and on a long strip each Twinkle flash also starts between frames.
 
 Wave uses the low 5 bits as the shape. Once, Reverse, and Fast are the option bits for Pulse, Color Mix, Alternate, and Gradient.
 
@@ -114,9 +118,13 @@ Wave uses the low 5 bits as the shape. Once, Reverse, and Fast are the option bi
 
 `magicband.builtin` 149 (`0x95`) draws the heartbeat effect as a 4895 look. On 500 ms frames, intensity 128 or above with custom 1 below 128 cuts on for one frame and stays off for the next three. Other 4895 looks cut on and fade out across the 30-frame loop.
 
+A timed Heartbeat look that leaves out `builtin` still runs as 4895 when `sx` is 128, `ix` is 251, and `c1` is 20, the settings of the `5BF0FB14` strobe. Send `"builtin": 0` to keep plain Heartbeat.
+
+When a post has a `magicband` object and an entry in its `seg` array sets `fx` to an MB effect, any `o1`, `o2`, or `o3` left out of that entry goes back to the effect's default. Gradient Smooth (`o2`) defaults to on and every other option defaults to off. This keeps an option from the previous look, such as Pulse Once, from turning into Chase Shuffle.
+
 A strip of five pixels is the band: pixel 0 is the center and pixels 1-4 are the ring. Outer and inner roles do not fill that strip with one color.
 
-The band renders 30 frames and plays that loop again. A wave that has not finished its cycle cuts back to the start of the loop. A random period is read once for each frame, and the random sequence repeats with the loop.
+The band renders 30 frames and plays that loop again. A wave that has not finished its cycle cuts back to the start of the loop. A random period is read once for each frame, and the random sequence repeats with the loop, except for Twinkle and Candle on a long strip.
 
 ## Segment roles
 
@@ -155,7 +163,7 @@ A look can give each segment a role. Send the roles with the look:
 | `3`, `bottomLeft`, or `band3` | LED 3 |
 | `4`, `topLeft`, or `band4` | LED 4 |
 
-`id` is the WLED segment id. Several segments may share a role. A bound segment fills with that one LED. Twinkle, Wand, Dot, Gradient, and stepped Color Mix still paint every pixel, using that LED's colors.
+`id` is the WLED segment id. Several segments may share a role. A bound segment fills with that one LED. Twinkle, Wand, Dot, Gradient with an offset, and stepped Color Mix still paint every pixel, using that LED's colors.
 
 A body that includes `seg` and leaves out `magicband.roles` clears the roles. Send the roles on every look that needs them. `GET /json/state` returns the roles that are not `all`.
 

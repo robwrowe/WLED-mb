@@ -54,6 +54,12 @@ struct State {
   bool started, drawn;                 // drawn: this band frame has already been evaluated
 };
 
+// One twinkle pixel on a long strip. Times are in band frames and run between frames.
+struct StripSpark { float age, fade, cycle; };
+
+// Average timing of sparkleSlot() for the current chance and decay, in band frames.
+struct SparkTiming { float fade, rest, rise; };
+
 class Fx {
   const Params &p_;
   State &s_;
@@ -66,6 +72,7 @@ class Fx {
     s_.rng = s_.rng * 0x5851F42D4C957F2DULL + 1;
     return ((uint32_t)(s_.rng >> 32) & 0x7FFFFFFF) % n;
   }
+  float unit() { return rnd(4096) / 4096.0f; }            // random value in [0, 1)
   static float clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
   static float sine(float turns) { return sinf(turns * 6.2831853f); }
   static RGB mix(RGB a, RGB b, float t) {
@@ -322,8 +329,10 @@ class Fx {
   }
 
   // Twinkles advance once per band frame, so their rate depends on the frame time.
-  uint8_t twinkleFrames(uint16_t &ms) {
-    syncLoop();
+  // `repeatLoop` false lets the random sequence run on past the 30-frame loop.
+  uint8_t twinkleFrames(uint16_t &ms, bool repeatLoop = true) {
+    if (repeatLoop) syncLoop();
+    else prepare();
     ms = frameMs(p_.fr);
     uint32_t due = (now_ - s_.frameAt) / ms;
     s_.frameAt += due * ms;
@@ -337,6 +346,57 @@ class Fx {
 
   RGB stepTwinkle(float &spark, uint8_t &wait, RGB color) {
     return p_.o2 ? candleSlot(spark, wait) : sparkleSlot(spark, wait, color);
+  }
+
+  // Measure the band twinkle so a long strip flashes at the same average rate and brightness.
+  SparkTiming sparkTiming() {
+    const uint8_t chance = atLeast1(val(p_.sx));
+    const float odds = chance < 128 ? chance / 128.0f : 1.0f;
+    const float keep = (atLeast1(val(p_.ix)) / 255.0f + 1) * 0.5f;
+    float lit = ceilf(logf(0.05f) / logf(keep));          // frames until the spark drops below 0.05
+    if (lit < 1) lit = 1;
+    const float energy = (1 - powf(keep, lit)) / (1 - keep);
+    const float cycle = lit + 4 + 1 / odds;               // lit frames, the 5-frame wait, then the random wait
+    float rise = 60.0f / frameMs(p_.fr);                  // short rise, so a flash does not pop on
+    if (rise > 0.5f) rise = 0.5f;
+    // The strip decay below has an area of 1/3 of its length, the rise 1/2. Size it to carry the same light.
+    float fade = rise + (energy - rise * 0.5f) * 3;
+    if (fade > cycle - 1) fade = cycle - 1;
+    return {fade, cycle - fade, rise};
+  }
+
+  // Pick this flash's own fade and rest. Both average out to the band timing.
+  void nextSpark(StripSpark &spark, const SparkTiming &timing) {
+    spark.fade = timing.fade * (0.7f + 0.6f * unit());
+    spark.cycle = spark.fade + timing.rest * (0.25f + 1.5f * unit());
+  }
+
+  // Start a pixel at a random point of its cycle, so the strip does not open with one shared burst.
+  void primeSpark(StripSpark &spark, const SparkTiming &timing) {
+    nextSpark(spark, timing);
+    spark.age = unit() * spark.cycle;
+  }
+
+  // Advance one strip pixel by `frames` band frames and return its colour.
+  RGB stepSpark(StripSpark &spark, const SparkTiming &timing, float frames, RGB color) {
+    spark.age += frames;
+    if (spark.age >= spark.cycle) {
+      spark.age -= spark.cycle;
+      nextSpark(spark, timing);
+      if (spark.age >= spark.cycle) spark.age = unit() * spark.cycle; // after a long stall
+    }
+    if (spark.age >= spark.fade) return {0, 0, 0};
+    if (spark.age < timing.rise) return mix({0, 0, 0}, color, spark.age / timing.rise);
+    const float left = (spark.fade - spark.age) / (spark.fade - timing.rise);
+    return mix({0, 0, 0}, color, left * left);
+  }
+
+  // Band frames elapsed since the last call, for twinkles that run between frames.
+  float sparkElapsed() {
+    prepare();
+    const uint32_t elapsed = now_ - s_.frameAt;
+    s_.frameAt = now_;
+    return (float)elapsed / frameMs(p_.fr);
   }
 
   static RGB blend(RGB a, RGB b, float t) { return mix(a, b, t); }
