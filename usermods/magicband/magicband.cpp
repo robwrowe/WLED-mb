@@ -1,13 +1,14 @@
 // WLED usermod: MagicBand+ looks as separate effects, and a "magicband" palette.
 //
 // The band has five LEDs: center, top right, bottom right, bottom left, top left.
-// Stepped shows, where each LED does its own thing, repeat all five along the segment.
-// Twinkle, Candle, and Wand give every pixel its own clock. Pixel i still takes the
+// Chase, Gradient, and Dot repeat the five band LEDs along the segment.
+// Twinkle, Candle, Wand, and stepped Color Mix give every pixel its own clock. Pixel i still takes the
 // colour of band LED i % 5, so a five-colour strobe keeps those colours.
 // Ring shows, where the center plays against the ring, put the center on the pixels set as
 // "center" in the usermod settings and the ring on the rest. The effect picks from its own values.
 // A look can also give each segment a role: outer or inner walks five colors on a chase and
 // splits center from ring on a ring show; a LED index paints that one band LED.
+// Stepped Color Mix still clocks every pixel, and uses the bound LED for that pixel's mix.
 //
 // Sliders take the packet's own bytes, so a rule can copy a byte straight into one.
 //
@@ -314,6 +315,41 @@ template <mb::Kind KIND> void mode_mb() {
   paintBand(led, centerStop > centerStart && mb::Fx::isRing(KIND, p), paintGain(KIND), KIND == mb::TWINKLE);
 }
 
+uint32_t hash32(uint32_t x) {
+  x ^= x >> 16; x *= 0x45D9F3Bu; x ^= x >> 16; x *= 0x45D9F3Bu; return x ^ (x >> 16);
+}
+
+// Stepped Color Mix: every pixel mixes on its own clock. Ring fades and a five-pixel band keep the grouped look.
+void mode_mb_mix() {
+  mb::Params p;
+  Data *d = begin(p);
+  if (!d) { SEGMENT.fill(paintColor(SEGCOLOR(0))); return; }
+  p.fr = effectFrame(mb::COLOR_MIX, p);
+  mb::Fx fx(p, d->state, strip.now);
+  if (strip.getLengthTotal() == mb::LEDS || mb::Fx::isRing(mb::COLOR_MIX, p)) {
+    mb::RGB led[mb::LEDS];
+    fx.draw(mb::COLOR_MIX, led);
+    paintBand(led, centerStop > centerStart && mb::Fx::isRing(mb::COLOR_MIX, p), paintGain(mb::COLOR_MIX));
+    return;
+  }
+  mb::RGB held[mb::LEDS];
+  fx.draw(mb::COLOR_MIX, held);                            // hold the band frame, then mix each pixel from that time
+  const uint32_t heldAt = fx.heldAt();
+  const uint16_t holdMs = frameMsOf(p.fr);
+  const bool fade = fx.smoothFade(mb::COLOR_MIX) && strip.now > heldAt;
+  const float t = fade ? (float)(strip.now - heldAt) / (float)holdMs : 0;
+  const uint8_t gain = paintGain(mb::COLOR_MIX);
+  for (unsigned i = 0; i < SEGLEN; i++) {
+    uint8_t ledIndex = strobeLed(i);
+    if (p.o1) ledIndex = (uint8_t)((ledIndex + fx.spinStep()) % mb::LEDS);
+    const uint32_t seed = hash32(i + 1);
+    const uint8_t phase = (uint8_t)seed;
+    mb::RGB c = fx.colorMixAt(heldAt, ledIndex, phase, seed);
+    if (t > 0 && t < 1) c = mb::Fx::blend(c, fx.colorMixAt(heldAt + holdMs, ledIndex, phase, seed), t);
+    SEGMENT.setPixelColor(i, paintColor(scaleRGB(c, gain)));
+  }
+}
+
 // Fill params the same way begin() does, after the caller has allocated and seeded Data.
 void fillParams(mb::Params &p, Data *d) {
   p.sx = SEGMENT.speed;   p.ix = SEGMENT.intensity;
@@ -366,10 +402,6 @@ void mode_mb_twinkle() {
   }
 }
 
-uint32_t hash32(uint32_t x) {
-  x ^= x >> 16; x *= 0x45D9F3Bu; x ^= x >> 16; x *= 0x45D9F3Bu; return x ^ (x >> 16);
-}
-
 // CD07 wand strobe: every pixel flashes on its own clock. The character is a guess, to tune beside a wand.
 void mode_mb_wand() {
   mb::Params p;
@@ -416,7 +448,7 @@ class MagicBandUsermod : public Usermod {
     usermodPalettes.push_back({preview, PALETTE_NAME, 0, PALETTE_LABEL});
 
     first_ = add(&mode_mb<mb::CHASE>, D_CHASE);
-    add(&mode_mb<mb::COLOR_MIX>, D_MIX);
+    add(&mode_mb_mix, D_MIX);
     add(&mode_mb_twinkle, D_TWINKLE);
     add(&mode_mb<mb::SHIMMER>, D_SHIMMER);
     add(&mode_mb<mb::HEARTBEAT>, D_HEARTBEAT);

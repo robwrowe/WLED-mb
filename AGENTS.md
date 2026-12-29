@@ -21,23 +21,16 @@ Read the applicable instructions before starting work:
 - Before writing or reviewing code in `wled00/`, `usermods/`, or `.github/workflows/`, read the [security hardening checklist](docs/hardening.instructions.md), and consult [detailed security review guidelines](docs/securecode.instructions.md) for actionable guidance.
 - Before running builds or validating changes, read the [agent build and test instructions](.github/agent-build.instructions.md).
 
-## Required User Agreement
+## Local fork
 
-Before editing files, committing, pushing, or opening a PR in the wled/WLED repo, show the human you're working with this notice and wait for an explicit yes in the current conversation:
-
-> WLED welcomes AI-assisted contributions, but not unreviewed ones.
-> I'll only edit, commit, push, or open a PR once you confirm
-> you'll review, understand, and take responsibility for the result.
-> Do you agree?
-
-A generic "go ahead" or silence doesn't count - get a clear yes. Until then, you may read files and answer questions, but do not modify files in the repository or make changes on GitHub.
+This tree is a MagicBand fork. Do not ask for an upstream WLED contribution agreement before editing, committing, or pushing. Do not open pull requests against wled/WLED unless the human asks.
 
 ### No agent-posted replies or issues
 
-Reviewer time is limited, and checking long AI-generated explanations for reasoning errors and hallucinations is costly. Even after the user agreement is confirmed:
+Reviewer time is limited, and checking long AI-generated explanations for reasoning errors and hallucinations is costly.
 
 - **Never post** replies to reviewer comments or discussions, and **never create issue tickets**, on the user's behalf. You may help the user draft the text locally; the human reviews it and posts it themselves.
-- Creating or updating pull requests remains allowed (after the user agreement is confirmed). Keep PR descriptions concise and factual, and include a summary written by the user in their own words, leading with what they want to achieve or what bothers them in plain language, as described in [CONTRIBUTING.md](CONTRIBUTING.md#opening-issues--feature-requests).
+- Creating or updating pull requests remains allowed when the human asks. Keep PR descriptions concise and factual, and include a summary written by the user in their own words, leading with what they want to achieve or what bothers them in plain language, as described in [CONTRIBUTING.md](CONTRIBUTING.md#opening-issues--feature-requests).
 
 ### Attribution for PR Descriptions, Comments and Replies
 

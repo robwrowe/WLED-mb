@@ -96,6 +96,8 @@ A value from 0 to 127 means twice that value inside the effect. A value from 128
 
 Color Mix offset 0-5 keeps the four ring LEDs together, so the center and the ring trade colors and the ring stays put. A larger offset steps the blend from one LED to the next. Move also walks the colors. The blend follows the packet wave. Mode 2 is a sine cross-fade.
 
+On a strip longer than five pixels, a stepped Color Mix gives every pixel its own mix clock, like Twinkle and Wand. Pixel i still follows band LED i % 5, unless a segment role binds that pixel to one LED. A center/ring Color Mix stays grouped. A five-pixel strip still paints the five band LEDs.
+
 Band frame is 0 = 50 ms, 1 = 100 ms, 2 = 250 ms, 3 = 500 ms. Chase, shimmer, and a square wave hold each band frame. A sine, triangle, or ramp fade keeps moving between those frames. Twinkle decay does the same.
 
 Wave uses the low 5 bits as the shape. Once, Reverse, and Fast are the option bits for Pulse, Color Mix, Alternate, and Gradient.
@@ -145,7 +147,7 @@ A look can give each segment a role. Send the roles with the look:
 | `3`, `bottomLeft`, or `band3` | LED 3 |
 | `4`, `topLeft`, or `band4` | LED 4 |
 
-`id` is the WLED segment id. Several segments may share a role. A bound segment fills with that one LED.
+`id` is the WLED segment id. Several segments may share a role. A bound segment fills with that one LED. Twinkle, Wand, and stepped Color Mix still paint every pixel, using that LED's colors.
 
 A body that includes `seg` and leaves out `magicband.roles` clears the roles. Send the roles on every look that needs them. `GET /json/state` returns the roles that are not `all`.
 

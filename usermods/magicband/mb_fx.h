@@ -341,6 +341,32 @@ class Fx {
 
   static RGB blend(RGB a, RGB b, float t) { return mix(a, b, t); }
 
+  uint32_t heldAt() const { return s_.frameAt; }
+  uint8_t spinStep() const { return s_.step; }
+
+  // Color Mix for one band LED at time `at`. `phase` offsets the wave. `seed` isolates a random period.
+  RGB colorMixAt(uint32_t at, uint8_t ledIndex, uint8_t phase, uint64_t seed) {
+    const State saved = s_;
+    const uint32_t savedNow = now_;
+    kind_ = COLOR_MIX;
+    prepare();
+    now_ = at;
+    syncLoop();
+    if (seed) s_.rng = seed;
+    r_[0x40] = r_[0x44] = r_[0x49] = 0x7F;
+    r_[0x4B] = 0x40; r_[0x0A] = 0x10;
+    for (uint8_t i = 0; i < LEDS; i++) r_[0x15 + i] = i;
+    r_[0x46] = mode() & 0x7F; r_[0x47] = p_.sx; r_[0x48] = 0; r_[0x4A] = phase;
+    const uint8_t w = get(0x74);
+    const uint8_t spread = val(p_.ix);
+    uint8_t m = w + spread * ledIndex;
+    if (ledIndex) m = ~m;
+    const RGB c = mix(p_.led[0], p_.led[1], m / 255.0f);
+    s_ = saved;
+    now_ = savedNow;
+    return c;
+  }
+
   // Square, noise, and chase stay on the band frame. A sine or ramp can move between frames.
   bool smoothFade(Kind kind) const {
     if (kind == PULSE || kind == HEARTBEAT || kind == GRADIENT) return true;
